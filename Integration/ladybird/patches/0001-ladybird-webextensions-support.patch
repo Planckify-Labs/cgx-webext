@@ -5620,10 +5620,10 @@ index f26f17c72..ff7e7cd5d 100644
          AccessibilityInterface.cpp
 diff --git a/UI/Qt/ExtensionsUI.cpp b/UI/Qt/ExtensionsUI.cpp
 new file mode 100644
-index 000000000..9e9abc90f
+index 000000000..e4dea6364
 --- /dev/null
 +++ b/UI/Qt/ExtensionsUI.cpp
-@@ -0,0 +1,1608 @@
+@@ -0,0 +1,1621 @@
 +/*
 + * Copyright (c) 2026, cgx-webext contributors
 + *
@@ -5738,6 +5738,19 @@ index 000000000..9e9abc90f
 +#    else
 +    WebView::Application::the().remove_extension(extension_id);
 +#    endif
++}
++
++// Extension popups and the extensions panel hang below their button in a toolbar at the top of the window, and open
++// above it when the button sits low in the window (the footer of the "everything in the sidebar" layout), like the
++// sidebar's own popovers.
++static void place_popover(Popover& popover, QWidget& anchor)
++{
++    auto* window = anchor.window();
++    auto anchor_center = anchor.mapTo(window, anchor.rect().center());
++    if (window && anchor_center.y() > window->height() / 2)
++        move_popover_above(popover, anchor, PopoverAlignment::Leading);
++    else
++        move_popover_below(popover, anchor, PopoverAlignment::Trailing);
 +}
 +
 +static JsonValue ask_core(StringView name, JsonObject const& args)
@@ -6151,7 +6164,7 @@ index 000000000..9e9abc90f
 +        card().adjustSize();
 +        adjustSize();
 +        if (m_anchor)
-+            move_popover_below(*this, *m_anchor, PopoverAlignment::Trailing);
++            place_popover(*this, *m_anchor);
 +    }
 +
 +    // Shown once the page has loaded and sized itself, as in Chrome, so that it does not flash empty; at the latest after
@@ -6168,7 +6181,7 @@ index 000000000..9e9abc90f
 +        m_revealed = true;
 +        show();
 +        if (m_anchor)
-+            move_popover_below(*this, *m_anchor, PopoverAlignment::Trailing);
++            place_popover(*this, *m_anchor);
 +        raise();
 +        m_view->setFocus(Qt::PopupFocusReason);
 +    }
@@ -6421,7 +6434,7 @@ index 000000000..9e9abc90f
 +        card().adjustSize();
 +        adjustSize();
 +        if (m_anchor)
-+            move_popover_below(*this, *m_anchor, PopoverAlignment::Trailing);
++            place_popover(*this, *m_anchor);
 +    }
 +
 +private:
@@ -6589,7 +6602,7 @@ index 000000000..9e9abc90f
 +    };
 +    open_panel() = panel;
 +    panel->show();
-+    move_popover_below(*panel, *m_puzzle_button, PopoverAlignment::Trailing);
++    place_popover(*panel, *m_puzzle_button);
 +    panel->raise();
 +}
 +
@@ -7404,7 +7417,7 @@ index c33ee6678..9cfe80fd1 100644
      double device_pixel_ratio() const { return m_device_pixel_ratio; }
      Optional<u64> display_id() const { return m_display_id; }
 diff --git a/UI/Qt/WindowToolbar.cpp b/UI/Qt/WindowToolbar.cpp
-index aa56a2481..c4a235c83 100644
+index aa56a2481..4a20e857f 100644
 --- a/UI/Qt/WindowToolbar.cpp
 +++ b/UI/Qt/WindowToolbar.cpp
 @@ -12,6 +12,9 @@
@@ -7430,7 +7443,20 @@ index aa56a2481..c4a235c83 100644
      if (m_feedback_button)
          toolbar_layout->addWidget(m_feedback_button, 0, Qt::AlignVCenter);
      toolbar_layout->addWidget(m_trailing_sidebar_slot, 0, Qt::AlignVCenter);
-@@ -1756,6 +1765,10 @@ void WindowToolbar::bind(Tab* tab)
+@@ -1475,6 +1484,12 @@ void WindowToolbar::lay_out_in_sidebar()
+ 
+     auto* footer_layout = static_cast<QBoxLayout*>(m_sidebar_footer->layout());
+     footer_layout->addWidget(m_downloads_button, 0, Qt::AlignVCenter);
++#if defined(ENABLE_WEBEXT)
++    // The extensions' buttons and the extensions menu, as in the toolbar of the other layouts.
++    if (!m_extensions_area)
++        m_extensions_area = new ExtensionsToolbarArea(m_toolbar);
++    footer_layout->addWidget(m_extensions_area, 0, Qt::AlignVCenter);
++#endif
+     if (m_feedback_button)
+         footer_layout->addWidget(m_feedback_button, 0, Qt::AlignVCenter);
+     footer_layout->setContentsMargins(m_sidebar_footer_leading_room, 0, m_sidebar_inset, 0);
+@@ -1756,6 +1771,10 @@ void WindowToolbar::bind(Tab* tab)
      if (m_tab)
          QObject::disconnect(m_tab, nullptr, this, nullptr);
      m_tab = tab;
