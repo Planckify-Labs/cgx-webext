@@ -260,6 +260,8 @@ impl Dispatcher {
             return reply(Ok(json!({})));
         };
         request.top_host = self.browser.borrow().tab(tab_id).and_then(|t| crate::match_pattern::split_url(&t.url)).map(|u| u.host);
+        request.incognito = details.get("incognito").and_then(Value::as_bool).unwrap_or(false)
+            || self.browser.borrow().tab(tab_id).is_some_and(|t| t.incognito);
         if let Some(id) = text("requestId") {
             let mut net = self.network.borrow_mut();
             match stage {
@@ -368,7 +370,8 @@ impl Dispatcher {
         remember_frame_allow: bool,
     ) -> (Option<(String, Decision)>, Vec<OwnedHeaderRule>) {
         let exts = self.extensions.borrow();
-        let mut ordered: Vec<&Extension> = exts.values().filter(|e| e.dnr.has_rules()).collect();
+        let mut ordered: Vec<&Extension> =
+            exts.values().filter(|e| e.dnr.has_rules() && (!request.incognito || e.private_allowed)).collect();
         if ordered.is_empty() {
             return (None, vec![]);
         }
@@ -469,6 +472,9 @@ impl Dispatcher {
         let mut out = vec![];
         for l in net.listeners.iter().filter(|l| l.stage == stage) {
             let Some(ext) = exts.get(&l.extension_id) else { continue };
+            if request.incognito && !ext.private_allowed {
+                continue;
+            }
             if foreign(ext, &request.url, initiator) || !ext.permissions.has_host_for_tab(request.tab_id, &request.url) {
                 continue;
             }
@@ -1048,11 +1054,12 @@ impl Dispatcher {
             }
             Value::Object(d)
         };
+        let private_tab = self.browser.borrow().tab(tab_id).is_some_and(|t| t.incognito);
         let targets: Vec<(String, bool)> = self
             .extensions
             .borrow()
             .values()
-            .filter(|e| e.permissions.has_api("webNavigation"))
+            .filter(|e| e.permissions.has_api("webNavigation") && (!private_tab || e.private_allowed))
             .map(|e| (e.id.clone(), crate::browser_api::is_firefox(e)))
             .collect();
         for (id, firefox) in targets {
@@ -1257,6 +1264,21 @@ mod tests {
 
     fn add_rules(d: &Dispatcher, rules: Value) {
         call(d, "declarativeNetRequest.updateDynamicRules", vec![json!({ "addRules": rules })]).unwrap();
+    }
+
+    #[test]
+    fn private_requests_reach_only_extensions_allowed_in_private_windows() {
+        let (d, _host) = setup(DNR);
+        add_rules(&d, json!([{"id": 1, "action": {"type": "block"}, "condition": {"urlFilter": "||ads.test^"}}]));
+        let private = |url: &str| {
+            let mut r = request(url, "script");
+            r["incognito"] = json!(true);
+            r
+        };
+        assert_eq!(now(&d, "beforeRequest", private("https://ads.test/a.js")), json!({}));
+        assert_eq!(now(&d, "beforeRequest", request("https://ads.test/a.js", "script")), json!({"cancel": true}));
+        d.set_private_allowed(ID, true);
+        assert_eq!(now(&d, "beforeRequest", private("https://ads.test/a.js")), json!({"cancel": true}));
     }
 
     #[test]

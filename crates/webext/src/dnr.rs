@@ -291,6 +291,8 @@ pub struct Request {
     pub third_party: bool,
     /// Present once the response headers arrived: names lowercased.
     pub response_headers: Option<Vec<(String, String)>>,
+    /// Made by a private window: only extensions allowed in private windows hear of it or act on it.
+    pub incognito: bool,
 }
 
 impl Request {
@@ -331,6 +333,7 @@ impl Request {
             tab_id,
             third_party,
             response_headers: None,
+            incognito: false,
         })
     }
 

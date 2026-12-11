@@ -163,6 +163,11 @@ pub struct Extension {
     pub seq: u64,
     /// Whether the extension is enabled (`management.setEnabled`).
     pub enabled: bool,
+    /// Allowed in private windows (Firefox's "Run in Private Windows"). Without it, private windows, their tabs, events
+    /// and requests do not exist for the extension.
+    pub private_allowed: bool,
+    /// Whether that is a choice that was made and kept, rather than the default.
+    pub private_saved: bool,
 }
 
 pub struct InstallOptions {
@@ -264,8 +269,11 @@ impl Dispatcher {
         if let Some(saved) = read_json("dnr") {
             dnr.restore(&saved, |p| options.files.text(p));
         }
+        let private_choice = self.host.read_storage(id, "private").map(|t| t.trim() == "true");
         self.next_serial.set(self.next_serial.get() + 1);
         let ext = Extension {
+            private_allowed: private_choice.unwrap_or(false) && manifest.incognito != "not_allowed",
+            private_saved: private_choice.is_some(),
             dnr,
             seq: self.next_serial.get(),
             enabled: true,
@@ -684,6 +692,9 @@ impl Dispatcher {
         if call.function == "__permissions.allowsFetch" {
             return reply(self.allows_fetch(&call));
         }
+        if let Some(tab) = self.names_hidden_private_tab(&call) {
+            return reply(Err(err(ErrorKind::InvalidArguments, format!("Invalid tab ID: {tab}"))));
+        }
         match self.route(&call) {
             Err(e) => reply(Err(e)),
             Ok((member, _)) if member.status == Status::Delegated => {
@@ -693,6 +704,33 @@ impl Dispatcher {
             }
             Ok((member, _)) => self.handle(&member, &call, reply),
         }
+    }
+
+    /// A private tab the call names, when the extension is not allowed in private windows: for it the tab does not exist.
+    fn names_hidden_private_tab(&self, call: &ApiCall) -> Option<i64> {
+        if self.private_allowed(&call.extension_id) {
+            return None;
+        }
+        let (namespace, member) = call.function.split_once('.')?;
+        let first = call.args.first().unwrap_or(&Value::Null);
+        let mut ids: Vec<i64> = vec![];
+        match namespace {
+            "tabs" if !matches!(member, "query" | "create" | "captureVisibleTab" | "getCurrent") => match first {
+                Value::Number(n) => ids.extend(n.as_i64()),
+                Value::Array(list) => ids.extend(list.iter().filter_map(Value::as_i64)),
+                _ => {}
+            },
+            "scripting" => ids.extend(first.get("target").and_then(|t| t.get("tabId")).and_then(Value::as_i64)),
+            "webNavigation" | "action" | "browserAction" | "pageAction" | "sidebarAction" => {
+                ids.extend(first.get("tabId").and_then(Value::as_i64));
+                if namespace == "pageAction" {
+                    ids.extend(first.as_i64());
+                }
+            }
+            _ => {}
+        }
+        let state = self.browser.borrow();
+        ids.into_iter().find(|id| state.tab(*id).is_some_and(|t| t.incognito))
     }
 
     /// Checks everything that can be decided without running the call.
@@ -955,7 +993,7 @@ impl Dispatcher {
         );
     }
 
-    fn persist_permissions(&self, id: &str) {
+    pub(crate) fn persist_permissions(&self, id: &str) {
         let data = self.extensions.borrow().get(id).map(|e| e.permissions.granted_to_json().to_string());
         if let Some(data) = data {
             self.host.write_storage(id, "permissions", &data);

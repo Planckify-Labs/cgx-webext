@@ -134,6 +134,38 @@ pub struct PermissionState {
     optional_set: MatchPatternSet,
     /// `activeTab` grants: tab id -> origin patterns, valid until the tab navigates or closes.
     active_tab: HashMap<i64, MatchPatternSet>,
+    /// MV3 extensions get per-site access controls ("Only When Clicked" / "Always Allow on host").
+    mv3: bool,
+    /// The user's per-site access choices: host -> `true` for "Always Allow", `false` for "Only When Clicked".
+    site_access: std::collections::BTreeMap<String, bool>,
+}
+
+/// What a browser's per-site access menu offers for an extension on a page, as Firefox's origin controls decide it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OriginControls {
+    /// The extension can do nothing on this page (header "Can't Read and Change Data" only).
+    pub no_access: bool,
+    /// The extension may run on every site, so the only choice is "On All Sites".
+    pub all_domains: bool,
+    pub when_clicked: bool,
+    pub always_on: bool,
+    /// Whether the extension can read and change the page now.
+    pub has_access: bool,
+    /// The page's host, for "Always Allow on <host>".
+    pub host: String,
+}
+
+impl OriginControls {
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "noAccess": self.no_access,
+            "allDomains": self.all_domains,
+            "whenClicked": self.when_clicked,
+            "alwaysOn": self.always_on,
+            "hasAccess": self.has_access,
+            "host": self.host,
+        })
+    }
 }
 
 impl PermissionState {
@@ -143,6 +175,7 @@ impl PermissionState {
             required_hosts: m.host_permissions.clone(),
             optional_api: m.optional_permissions.iter().cloned().collect(),
             optional_hosts: m.optional_host_permissions.clone(),
+            mv3: m.is_mv3(),
             ..Default::default()
         };
         // "tabs"-less extensions still get chrome.tabs; see Registry. Content-script matches imply no API permission.
@@ -165,16 +198,68 @@ impl PermissionState {
 
     /// Whether the extension may access the given URL via host permissions alone.
     pub fn has_host(&self, url: &str) -> bool {
+        if let Some(always) = Self::host_of(url).and_then(|host| self.site_access.get(&host).copied()) {
+            return always && self.could_request(url);
+        }
         self.effective_hosts.matches(url)
     }
 
+    fn host_of(url: &str) -> Option<String> {
+        split_url(url).map(|u| u.host).filter(|host| !host.is_empty())
+    }
+
+    /// Whether the manifest lets the extension have `url`'s host, granted now or not.
+    fn could_request(&self, url: &str) -> bool {
+        self.required_set.matches(url) || self.optional_set.matches(url) || self.effective_hosts.matches(url)
+    }
+
+    /// The per-site access menu for `url` in tab `tab_id` (Firefox's `OriginControls.getState`).
+    pub fn origin_controls(&self, tab_id: Option<i64>, url: &str) -> Option<OriginControls> {
+        if !self.mv3 {
+            return None;
+        }
+        let parsed = split_url(url);
+        let host = parsed.as_ref().map(|u| u.host.clone()).unwrap_or_default();
+        let web = parsed.as_ref().is_some_and(|u| matches!(u.scheme.as_str(), "http" | "https")) && !host.is_empty();
+        let active_tab = self.has_api("activeTab");
+        let could_request = self.could_request(url);
+        let has_access = match tab_id {
+            Some(tab) => self.has_host_for_tab(tab, url),
+            None => self.has_host(url),
+        };
+        let mut controls = OriginControls { host, has_access, ..Default::default() };
+        if !web || (!could_request && !has_access && !active_tab) {
+            controls.no_access = true;
+        } else if !could_request && !has_access {
+            controls.when_clicked = true;
+        } else if self.grants_all_hosts() && !self.site_access.values().any(|always| !always) {
+            controls.all_domains = true;
+        } else {
+            controls.when_clicked = true;
+            controls.always_on = true;
+        }
+        Some(controls)
+    }
+
+    /// The user's choice for `url`'s host: `true` always allows the extension there, `false` lets it in only when its
+    /// button is clicked. Returns whether anything changed.
+    pub fn set_site_access(&mut self, url: &str, always: bool) -> bool {
+        let Some(host) = Self::host_of(url) else {
+            return false;
+        };
+        self.site_access.insert(host, always) != Some(always)
+    }
+
     pub fn has_host_for_tab(&self, tab_id: i64, url: &str) -> bool {
-        self.has_host(url) || (self.has_api("activeTab") && self.active_tab.get(&tab_id).is_some_and(|s| s.matches(url)))
+        // A tab grant exists only when `grant_active_tab` allowed it (activeTab, or a site set to "Only When Clicked").
+        self.has_host(url) || self.active_tab.get(&tab_id).is_some_and(|s| s.matches(url))
     }
 
     /// Records a user gesture on an extension action for `activeTab`: temporary access to the tab's current origin.
     pub fn grant_active_tab(&mut self, tab_id: i64, url: &str) {
-        if !self.has_api("activeTab") {
+        // "Only When Clicked" sites are reachable the same way, for the visit.
+        let withheld = Self::host_of(url).and_then(|host| self.site_access.get(&host).copied()) == Some(false) && self.could_request(url);
+        if !self.has_api("activeTab") && !withheld {
             return;
         }
         if let Some(u) = split_url(url)
@@ -294,10 +379,13 @@ impl PermissionState {
 
     /// State to persist across sessions: the optional permissions the user granted.
     pub fn granted_to_json(&self) -> serde_json::Value {
-        serde_json::json!({ "permissions": self.granted_api, "origins": self.granted_hosts })
+        serde_json::json!({ "permissions": self.granted_api, "origins": self.granted_hosts, "siteAccess": self.site_access })
     }
 
     pub fn restore_granted(&mut self, v: &serde_json::Value) {
+        if let Some(sites) = v.get("siteAccess").and_then(serde_json::Value::as_object) {
+            self.site_access = sites.iter().filter_map(|(host, always)| Some((host.clone(), always.as_bool()?))).collect();
+        }
         if let Ok(req) = PermissionRequest::from_json(v) {
             // Only restore what the manifest still allows as optional.
             let allowed: Vec<String> = req.permissions.into_iter().filter(|p| self.optional_api.contains(p)).collect();
@@ -407,5 +495,35 @@ mod tests {
     fn known_permissions() {
         assert!(is_known_api_permission("storage"));
         assert!(!is_known_api_permission("superpowers"));
+    }
+
+    #[test]
+    fn mv3_site_access_follows_the_users_choice_per_host() {
+        let m = crate::manifest::parse_manifest(
+            r#"{"manifest_version":3,"name":"x","version":"1","host_permissions":["https://example.com/*"]}"#,
+        )
+        .manifest
+        .unwrap();
+        let mut s = PermissionState::from_manifest(&m);
+        let url = "https://example.com/page";
+        let controls = s.origin_controls(Some(1), url).unwrap();
+        assert!(controls.when_clicked && controls.always_on && controls.has_access);
+        assert_eq!(controls.host, "example.com");
+
+        assert!(s.set_site_access(url, false));
+        assert!(!s.has_host(url), "only when clicked withholds the host");
+        s.grant_active_tab(1, url);
+        assert!(s.has_host_for_tab(1, url), "a click lets it in for the visit");
+        assert!(!s.origin_controls(Some(2), url).unwrap().has_access);
+
+        let mut restored = PermissionState::from_manifest(&m);
+        restored.restore_granted(&s.granted_to_json());
+        assert!(!restored.has_host(url), "the choice survives a restart");
+        assert!(restored.set_site_access(url, true));
+        assert!(restored.has_host(url));
+
+        assert!(s.origin_controls(Some(1), "about:blank").unwrap().no_access);
+        let mv2 = crate::manifest::parse_manifest(r#"{"manifest_version":2,"name":"x","version":"1"}"#).manifest.unwrap();
+        assert!(PermissionState::from_manifest(&mv2).origin_controls(None, url).is_none());
     }
 }

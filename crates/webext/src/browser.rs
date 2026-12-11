@@ -183,6 +183,36 @@ impl BrowserState {
             .or_else(|| self.windows.iter().find(|w| w.kind == "normal").map(|w| w.id))
     }
 
+    /// [`Self::current_window`] for an extension that may not see private windows: when that is a private window, the
+    /// focused window it can see, else its first normal one.
+    pub fn current_window_for(&self, caller_tab: Option<i64>, private: bool) -> Option<i64> {
+        let current = self.current_window(caller_tab);
+        if private || current.and_then(|id| self.window(id)).is_none_or(|w| !w.incognito) {
+            return current;
+        }
+        let visible = || self.windows.iter().filter(|w| !w.incognito);
+        visible().find(|w| w.focused).or_else(|| visible().find(|w| w.kind == "normal")).or_else(|| visible().next()).map(|w| w.id)
+    }
+
+    /// Whether a change is about a private window or one of its tabs, in the state before or after it.
+    pub fn change_is_private(change: &Change, old: &BrowserState, new: &BrowserState) -> bool {
+        let window = |id: i64| [old, new].iter().any(|s| s.window(id).is_some_and(|w| w.incognito));
+        let tab = |id: i64| [old, new].iter().any(|s| s.tab(id).is_some_and(|t| t.incognito));
+        match change {
+            Change::WindowCreated(id) | Change::WindowRemoved(id) | Change::FocusChanged(id) | Change::BoundsChanged(id) => window(*id),
+            Change::TabHighlighted { window_id, .. } => window(*window_id),
+            Change::TabCreated(id) => tab(*id),
+            Change::TabRemoved { tab_id, .. }
+            | Change::TabUpdated { tab_id, .. }
+            | Change::TabActivated { tab_id, .. }
+            | Change::TabMoved { tab_id, .. }
+            | Change::TabDetached { tab_id, .. }
+            | Change::TabAttached { tab_id, .. }
+            | Change::TabZoom { tab_id, .. } => tab(*tab_id),
+            _ => false,
+        }
+    }
+
     pub fn active_tab_of(&self, window_id: i64) -> Option<&TabState> {
         self.window(window_id).and_then(|w| w.tabs.iter().find(|t| t.active))
     }
@@ -196,9 +226,19 @@ pub struct Visibility<'a> {
     pub can_access: &'a dyn Fn(i64, &str) -> bool,
     /// Firefox-style extensions get Firefox's extra `Tab` fields.
     pub firefox: bool,
+    /// Allowed in private windows: without it, private windows and their tabs do not exist for the extension.
+    pub private: bool,
 }
 
 impl Visibility<'_> {
+    pub fn sees_window(&self, window: &WindowState) -> bool {
+        self.private || !window.incognito
+    }
+
+    pub fn sees_tab(&self, tab: &TabState) -> bool {
+        self.private || !tab.incognito
+    }
+
     pub fn sees_url(&self, tab: &TabState) -> bool {
         self.all_tabs || (self.can_access)(tab.id, &tab.url)
     }
@@ -324,9 +364,11 @@ pub fn query(state: &BrowserState, q: &Value, current_window: Option<i64>, vis: 
     let group = q.get("groupId").and_then(Value::as_i64);
     let muted = as_bool_filter(q, "muted");
 
+    // For an extension that may not see private windows, the last focused window is the last one it can see.
+    let last_focused_window = if vis.private { state.last_focused_window } else { state.current_window_for(None, false) };
     let mut out = vec![];
     for w in &state.windows {
-        if window_id.is_some_and(|id| id != w.id) {
+        if window_id.is_some_and(|id| id != w.id) || !vis.sees_window(w) {
             continue;
         }
         if let Some(c) = current
@@ -335,14 +377,14 @@ pub fn query(state: &BrowserState, q: &Value, current_window: Option<i64>, vis: 
             continue;
         }
         if let Some(l) = last_focused
-            && (Some(w.id) == state.last_focused_window) != l
+            && (Some(w.id) == last_focused_window) != l
         {
             continue;
         }
         if window_type.is_some_and(|t| t != w.kind) {
             continue;
         }
-        for t in &w.tabs {
+        for t in w.tabs.iter().filter(|t| vis.sees_tab(t)) {
             let bools = [
                 ("active", t.active),
                 ("pinned", t.pinned),
@@ -664,7 +706,7 @@ mod tests {
     }
 
     fn sees_all() -> Visibility<'static> {
-        Visibility { all_tabs: true, can_access: &|_, _| false, firefox: false }
+        Visibility { all_tabs: true, can_access: &|_, _| false, firefox: false, private: true }
     }
 
     #[test]
@@ -681,7 +723,7 @@ mod tests {
     #[test]
     fn tab_objects_hide_urls_without_permission() {
         let s = two_windows();
-        let none = Visibility { all_tabs: false, can_access: &|_, url| url.starts_with("https://b.test"), firefox: false };
+        let none = Visibility { all_tabs: false, can_access: &|_, url| url.starts_with("https://b.test"), firefox: false, private: true };
         let a = tab_json(s.tab(10).unwrap(), &none);
         assert!(a.get("url").is_none() && a.get("title").is_none());
         let b = tab_json(s.tab(11).unwrap(), &none);
@@ -715,7 +757,7 @@ mod tests {
         let mixed = query(&with_page, &json!({"url": ["chrome-extension://abc/*", "*://c.test/*"]}), None, &v).unwrap();
         assert_eq!(mixed.iter().map(|t| t["id"].as_i64().unwrap()).collect::<Vec<_>>(), vec![11, 20]);
         // Without permission to see URLs, a URL filter matches nothing.
-        let blind = Visibility { all_tabs: false, can_access: &|_, _| false, firefox: false };
+        let blind = Visibility { all_tabs: false, can_access: &|_, _| false, firefox: false, private: true };
         assert!(query(&s, &json!({"url": "<all_urls>"}), None, &blind).unwrap().is_empty());
     }
 
@@ -791,7 +833,7 @@ mod tests {
         let changes = diff(&old, &new);
         assert!(changes.contains(&Change::TabLeftOrigin(10)));
         let update = changes.iter().find(|c| matches!(c, Change::TabUpdated { .. })).unwrap();
-        let blind = Visibility { all_tabs: false, can_access: &|_, _| false, firefox: false };
+        let blind = Visibility { all_tabs: false, can_access: &|_, _| false, firefox: false, private: true };
         assert!(event_for(update, &new, &blind).is_none());
         let (name, args) = event_for(update, &new, &sees_all()).unwrap();
         assert_eq!(name, "tabs.onUpdated");
