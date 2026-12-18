@@ -8,8 +8,8 @@
 //!
 //! | primitive | arguments (one object) | result |
 //! |---|---|---|
-//! | `host.tabs.create` | `windowId?, index?, url?, active, pinned, openerTabId?` | `{ tabId }` |
-//! | `host.tabs.update` | `tabId, url?, active?, pinned?, muted?, highlighted?` | `null` |
+//! | `host.tabs.create` | `windowId?, index?, url?, active, pinned, openerTabId?` | `{ tabId }` (a `tabs.Tab`'s `id` is read too) |
+//! | `host.tabs.update` | `tabId, url?, active?, pinned?, muted?, highlighted?` | `null`, or `{ tabId }` when the tab's id changed |
 //! | `host.tabs.remove` | `tabIds` | `null` |
 //! | `host.tabs.reload` | `tabId, bypassCache` | `null` |
 //! | `host.tabs.navigateHistory` | `tabId, delta` | `null` |
@@ -101,6 +101,13 @@ pub fn handles(full_name: &str) -> bool {
 
 /// The browser Chrome cannot script: other extensions, the stores, and the browser's own pages.
 const CANNOT_ACCESS: &str = "Cannot access contents of the page. Extension manifest must request permission to access the respective host.";
+
+/// The id a primitive reports for the tab or window it made: `key` (`tabId`, `windowId`) as the contract says, or the
+/// `id` of a `tabs.Tab` / `windows.Window` when a host answers with the whole object. A host that answered with an object
+/// once made every `tabs.create` fail, and extensions that wait on it (AdGuard's first-run page) never finish starting.
+pub(crate) fn reported_id(answer: &Value, key: &str) -> Option<i64> {
+    answer.get(key).or_else(|| answer.get("id")).and_then(Value::as_i64)
+}
 
 fn no_tab(id: i64) -> ApiError {
     ApiError::runtime(format!("No tab with id: {id}."))
@@ -1422,7 +1429,7 @@ impl Dispatcher {
         let a1 = call.arg(1).clone();
         let tab_then = |id_key: &'static str| {
             move |this: &Dispatcher, call: &ApiCall, v: Value| -> ApiResult {
-                let id = v.get(id_key).and_then(Value::as_i64).ok_or_else(|| ApiError::runtime("The browser did not report the tab"))?;
+                let id = reported_id(&v, id_key).ok_or_else(|| ApiError::runtime("The browser did not report the tab"))?;
                 this.tab_for(call, id)
             }
         };
@@ -1508,7 +1515,10 @@ impl Dispatcher {
                         if rest.get("selected").and_then(Value::as_bool) == Some(true) {
                             args["active"] = json!(true);
                         }
-                        self.host_call(call, "host.tabs.update", args, reply, move |this, _| this.tab_for(&c, tab_id))
+                        // A host whose tab ids follow a tab's view reports the new id when the update loaded an unloaded tab.
+                        self.host_call(call, "host.tabs.update", args, reply, move |this, v| {
+                            this.tab_for(&c, reported_id(&v, "tabId").unwrap_or(tab_id))
+                        })
                     }
                     "discard" => self
                         .host_call(call, "host.tabs.discard", json!({ "tabId": tab_id }), reply, move |this, _| this.tab_for(&c, tab_id)),
@@ -1723,10 +1733,7 @@ impl Dispatcher {
                 });
                 let c = call.clone();
                 self.host_call(call, "host.windows.create", args, reply, move |this, v| {
-                    let id = v
-                        .get("windowId")
-                        .and_then(Value::as_i64)
-                        .ok_or_else(|| ApiError::runtime("The browser did not report the window"))?;
+                    let id = reported_id(&v, "windowId").ok_or_else(|| ApiError::runtime("The browser did not report the window"))?;
                     this.window_for(&c, id, true)
                 })
             }
@@ -2121,6 +2128,10 @@ mod tests {
         /// What injected code evaluates to, per frame.
         inject_result: RefCell<Value>,
         deliveries: RefCell<Vec<(u64, Value)>>,
+        /// Answer `tabs.create` / `windows.create` with the whole `tabs.Tab` / `windows.Window`, as Zendia did.
+        answers_with_objects: std::cell::Cell<bool>,
+        /// Give a navigated tab a new id, as a host whose tab ids follow views does for an unloaded tab.
+        renumbers_on_navigate: std::cell::Cell<bool>,
     }
 
     impl FakeBrowser {
@@ -2205,10 +2216,23 @@ mod tests {
                         tabs.push((id, a["url"].as_str().unwrap_or("about:blank").into(), a["active"] == json!(true)));
                     }
                     self.push();
-                    json!({ "tabId": id })
+                    if self.answers_with_objects.get() {
+                        json!({ "id": id, "windowId": window, "url": a["url"], "active": a["active"] })
+                    } else {
+                        json!({ "tabId": id })
+                    }
                 }
                 "host.tabs.update" => {
-                    let tab = a["tabId"].as_i64().unwrap();
+                    let mut tab = a["tabId"].as_i64().unwrap();
+                    let mut answer = Value::Null;
+                    if a["url"].is_string() && self.renumbers_on_navigate.get() {
+                        let new_id = self.fresh_id();
+                        for (_, _, tabs) in self.windows.borrow_mut().iter_mut() {
+                            tabs.iter_mut().filter(|e| e.0 == tab).for_each(|e| e.0 = new_id);
+                        }
+                        tab = new_id;
+                        answer = json!({ "tabId": new_id });
+                    }
                     if a["active"] == json!(true) {
                         self.activate(tab);
                     }
@@ -2216,7 +2240,7 @@ mod tests {
                         self.navigate(tab, url);
                     }
                     self.push();
-                    Value::Null
+                    answer
                 }
                 "host.tabs.remove" => {
                     let ids: Vec<i64> = a["tabIds"].as_array().unwrap().iter().filter_map(Value::as_i64).collect();
@@ -2239,7 +2263,11 @@ mod tests {
                     self.windows.borrow_mut().push((id, a["type"].as_str().unwrap_or("normal").into(), vec![(tab, url, true)]));
                     *self.focused.borrow_mut() = id;
                     self.push();
-                    json!({ "windowId": id })
+                    if self.answers_with_objects.get() {
+                        json!({ "id": id, "focused": true, "type": "normal" })
+                    } else {
+                        json!({ "windowId": id })
+                    }
                 }
                 "host.windows.update" => {
                     if a["focused"] == json!(true) {
@@ -2340,6 +2368,26 @@ mod tests {
         // update without a tab id acts on the active tab.
         call(&d, "tabs.update", vec![json!({"url": "https://d.test/"})]).unwrap();
         assert_eq!(b.primitives.borrow().last().unwrap().1["tabId"], 10);
+    }
+
+    #[test]
+    fn a_host_answering_with_whole_objects_still_reports_what_it_made() {
+        let (d, b) = setup(r#"{"manifest_version":3,"name":"x","version":"1","permissions":["tabs"]}"#, &[("page.html", "")]);
+        b.answers_with_objects.set(true);
+        let tab = call(&d, "tabs.create", vec![json!({"url": "page.html"})]).expect("a tabs.Tab answer names the tab");
+        assert_eq!(tab["url"], format!("chrome-extension://{ID}/page.html"));
+        let window = call(&d, "windows.create", vec![json!({"url": "https://w.test/"})]).expect("a windows.Window answer names the window");
+        assert_eq!(window["tabs"][0]["url"], "https://w.test/");
+    }
+
+    #[test]
+    fn navigating_a_tab_that_gets_a_new_id_answers_with_the_new_tab() {
+        let (d, b) = setup(r#"{"manifest_version":3,"name":"x","version":"1","permissions":["tabs"]}"#, &[]);
+        b.renumbers_on_navigate.set(true);
+        let updated = call(&d, "tabs.update", vec![json!(11), json!({"url": "https://c.test/"})]).expect("the new id is followed");
+        assert_ne!(updated["id"], 11);
+        assert_eq!(updated["url"], "https://c.test/");
+        assert!(call(&d, "tabs.get", vec![json!(11)]).is_err(), "the old id is gone");
     }
 
     #[test]

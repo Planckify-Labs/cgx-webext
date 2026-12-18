@@ -1666,7 +1666,7 @@ impl Dispatcher {
                         let req = json!({ "url": tab.url, "active": true, "pinned": tab.pinned });
                         let ext_id = call.extension_id.clone();
                         self.host_call(call, "host.tabs.create", req, reply, move |this, v| {
-                            let tid = v.get("tabId").and_then(Value::as_i64);
+                            let tid = crate::browser_api::reported_id(&v, "tabId");
                             let restored = tid
                                 .and_then(|id| this.browser.borrow().tab(id).cloned())
                                 .and_then(|t| this.with_visibility(&ext_id, |vis| tab_json(&t, vis)))
@@ -1679,7 +1679,7 @@ impl Dispatcher {
                         let req = json!({ "urls": urls, "focused": true, "incognito": false, "type": window.kind });
                         let ext_id = call.extension_id.clone();
                         self.host_call(call, "host.windows.create", req, reply, move |this, v| {
-                            let wid = v.get("windowId").and_then(Value::as_i64);
+                            let wid = crate::browser_api::reported_id(&v, "windowId");
                             let restored = wid
                                 .and_then(|id| this.browser.borrow().window(id).cloned())
                                 .and_then(|w| this.with_visibility(&ext_id, |vis| window_json(&w, true, vis)))
