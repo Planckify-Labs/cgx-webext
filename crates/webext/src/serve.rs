@@ -525,7 +525,10 @@ fn serve_from(ext: &Extension, base: &str, path: &str, initiator: Option<&str>) 
     let Some(data) = ext.files.get(path) else { return Served::error(404, &ext.id, "not found") };
     let mime = mime_for_path(path);
     let is_html = mime.starts_with("text/html");
-    let body = if is_html && same { inject_boot_scripts(&String::from_utf8_lossy(data)).into_bytes() } else { data.to_vec() };
+    // Web-accessible HTML documents (e.g. uBlock Origin's `epicker-ui.html` iframe) run in the extension's own origin
+    // once framed by a web page, so they need the shim/boot scripts too (just as Chrome/Firefox expose `chrome.*` /
+    // `browser.*` to web-accessible extension frames).
+    let body = if is_html { inject_boot_scripts(&String::from_utf8_lossy(data)).into_bytes() } else { data.to_vec() };
     Served {
         status: 200,
         mime: mime.into(),
@@ -586,6 +589,7 @@ mod tests {
         );
         files.insert("popup.js", b"console.log(1)".to_vec());
         files.insert("public/logo.png", vec![0x89, b'P', b'N', b'G']);
+        files.insert("public/picker.html", b"<!doctype html><html><head></head><body>picker</body></html>".to_vec());
         files.insert("dir/a b.txt", b"spaced".to_vec());
         d.install("abcdefghijklmnopabcdefghijklmnop", manifest, InstallOptions { base_url: BASE.into(), locales: vec![], files });
         d
@@ -634,6 +638,12 @@ mod tests {
         let d = dispatcher();
         let page = Some("https://www.example.com");
         assert_eq!(get(&d, "public/logo.png", page).status, 200);
+        let picker = get(&d, "public/picker.html", page);
+        assert_eq!(picker.status, 200);
+        assert!(
+            String::from_utf8(picker.body).unwrap().contains("/__cgx__/boot.js"),
+            "web-accessible HTML frames must receive boot scripts so extension APIs initialize"
+        );
         assert_eq!(get(&d, "popup.js", page).status, 403);
         assert_eq!(get(&d, "popup.html", page).status, 403);
         assert_eq!(get(&d, "public/logo.png", Some("https://evil.test")).status, 403);
