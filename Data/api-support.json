@@ -30,6 +30,7 @@
     "system.memory.getInfo": "Ladybird does not report system memory yet (host.system.memory).",
     "system.storage.getInfo": "Ladybird does not report storage devices yet (host.system.storage).",
     "system.display.getInfo": "Ladybird does not report displays yet (host.system.display).",
+    "runtime.connectNative": "Ladybird has no native messaging hosts yet (host.runtime.connectNative).",
     "runtime.sendNativeMessage": "Ladybird has no native messaging hosts yet (host.runtime.sendNativeMessage).",
     "runtime.restart": "Restarting the browser for an extension is not wired to Ladybird yet (host.runtime.restart).",
     "commands.openShortcutSettings": "Ladybird has no shortcut settings page yet (host.commands.openShortcutSettings).",
@@ -49,8 +50,8 @@
       "permission": null,
       "engines": ["chrome", "firefox"],
       "functions": {
-        "implemented": ["getManifest", "getURL", "connect", "sendMessage", "openOptionsPage", "reload", "getPlatformInfo", "setUninstallURL", "getBrowserInfo", "getContexts", "getVersion", "sendNativeMessage", "requestUpdateCheck", "restart"],
-        "planned": ["connectNative", "getBackgroundPage", "getPackageDirectoryEntry", "getDocumentId", "getFrameId"]
+        "implemented": ["getManifest", "getURL", "connect", "sendMessage", "openOptionsPage", "reload", "getPlatformInfo", "setUninstallURL", "getBrowserInfo", "getContexts", "getVersion", "connectNative", "sendNativeMessage", "requestUpdateCheck", "restart"],
+        "planned": ["getBackgroundPage", "getPackageDirectoryEntry", "getDocumentId", "getFrameId"]
       },
       "events": {
         "implemented": ["onInstalled", "onStartup", "onMessage", "onConnect", "onConnectExternal", "onSuspend", "onSuspendCanceled", "onUpdateAvailable", "onUserScriptMessage", "onBrowserUpdateAvailable", "onPerformanceWarning", "onRestartRequired", "onUserScriptConnect"],

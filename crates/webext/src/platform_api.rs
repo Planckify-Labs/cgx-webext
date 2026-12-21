@@ -61,6 +61,7 @@ pub fn handles(full_name: &str) -> bool {
             | "contextMenus.overrideContext"
             | "contextMenus.getTargetElement"
             | "commands.openShortcutSettings"
+            | "runtime.connectNative"
             | "runtime.sendNativeMessage"
             | "runtime.requestUpdateCheck"
             | "runtime.restart"
@@ -2552,25 +2553,52 @@ impl Dispatcher {
     // ---- runtime extras (native messaging, update check, restart) ---------------------------------------------------
 
     fn runtime_extra_api(&self, op: &str, call: &ApiCall, reply: Reply) {
+        let validate_native_app = |op_name: &str, allow_uppercase: bool| -> Result<String, ApiError> {
+            if !self.with_ext(call, |e| Ok(e.permissions.has_api("nativeMessaging"))).unwrap_or(false) {
+                return Err(ApiError::new(
+                    ErrorKind::PermissionDenied,
+                    format!("'runtime.{op_name}' requires the \"nativeMessaging\" permission"),
+                ));
+            }
+            let Some(app) = call.arg(0).as_str() else {
+                return Err(ApiError::invalid("application must be a string"));
+            };
+            let valid = !app.is_empty()
+                && !app.starts_with('.')
+                && !app.ends_with('.')
+                && !app.contains("..")
+                && app.bytes().all(|b| {
+                    let alnum = if allow_uppercase {
+                        b.is_ascii_alphanumeric()
+                    } else {
+                        b.is_ascii_lowercase() || b.is_ascii_digit()
+                    };
+                    alnum || matches!(b, b'_' | b'.' | b'-')
+                });
+            if !valid {
+                return Err(ApiError::invalid(format!("Invalid native messaging host name '{app}'.")));
+            }
+            Ok(app.to_string())
+        };
         match op {
-            "sendNativeMessage" => {
-                if !self.with_ext(call, |e| Ok(e.permissions.has_api("nativeMessaging"))).unwrap_or(false) {
-                    return reply(Err(ApiError::new(
-                        ErrorKind::PermissionDenied,
-                        "'runtime.sendNativeMessage' requires the \"nativeMessaging\" permission",
-                    )));
-                }
-                let Some(app) = call.arg(0).as_str() else {
-                    return reply(Err(ApiError::invalid("application must be a string")));
+            "connectNative" => {
+                let app = match validate_native_app("connectNative", true) {
+                    Ok(app) => app,
+                    Err(e) => return reply(Err(e)),
                 };
-                let valid = !app.is_empty()
-                    && !app.starts_with('.')
-                    && !app.ends_with('.')
-                    && !app.contains("..")
-                    && app.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'.' | b'-'));
-                if !valid {
-                    return reply(Err(ApiError::invalid(format!("Invalid native messaging host name '{app}'."))));
-                }
+                self.host_call(
+                    call,
+                    "host.runtime.connectNative",
+                    json!({ "application": app, "portId": call.arg(1) }),
+                    reply,
+                    |_, v| Ok(v),
+                );
+            }
+            "sendNativeMessage" => {
+                let app = match validate_native_app("sendNativeMessage", false) {
+                    Ok(app) => app,
+                    Err(e) => return reply(Err(e)),
+                };
                 self.host_call(
                     call,
                     "host.runtime.sendNativeMessage",
@@ -2814,6 +2842,7 @@ mod tests {
         d.host_event("captivePortalState", &json!({"state": "unlocked_portal"}));
         assert_eq!(call(&d, "captivePortal.getState", vec![]).unwrap(), "unlocked_portal");
         assert_eq!(call(&d, "runtime.requestUpdateCheck", vec![]).unwrap()["status"], "no_update");
+        call(&d, "runtime.connectNative", vec![json!("com.example.Host"), json!("1.1")]).unwrap();
         call(&d, "runtime.sendNativeMessage", vec![json!("com.example.host"), json!({"ping": 1})]).unwrap();
     }
 }

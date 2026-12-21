@@ -11,8 +11,8 @@ How much of the Chrome and Firefox extension API surface is covered. Numbers cou
 
 | Browser | Members | core | +host | Ladybird today | planned |
 |---|---:|---:|---:|---:|---:|
-| Chrome | 399 | 93.5% | 94.0% | 86.5% | 24 |
-| Firefox | 418 | 94.3% | 94.7% | 89.5% | 22 |
+| Chrome | 399 | 93.7% | 94.2% | 86.5% | 23 |
+| Firefox | 418 | 94.5% | 95.0% | 89.5% | 21 |
 
 ## By namespace
 
@@ -60,7 +60,7 @@ Each cell is `core/+host/total` members available in that browser.
 | `privacy` | 3/3/3 | 3/3/3 | 0 |
 | `proxy` | – | 0/0/3 | – |
 | `publicSuffix` | 3/3/3 | 3/3/3 | 0 |
-| `runtime` | 26/27/30 | 26/27/31 | 3 |
+| `runtime` | 27/28/30 | 27/28/31 | 2 |
 | `scripting` | 7/7/7 | 7/7/7 | 0 |
 | `search` | 1/1/1 | 3/3/3 | 0 |
 | `sessions` | 4/4/4 | 12/12/12 | 0 |
@@ -110,6 +110,7 @@ The core provides these, but Ladybird does not have the browser-side part yet, s
 - `system.memory.getInfo`: Ladybird does not report system memory yet (host.system.memory).
 - `system.storage.getInfo`: Ladybird does not report storage devices yet (host.system.storage).
 - `system.display.getInfo`: Ladybird does not report displays yet (host.system.display).
+- `runtime.connectNative`: Ladybird has no native messaging hosts yet (host.runtime.connectNative).
 - `runtime.sendNativeMessage`: Ladybird has no native messaging hosts yet (host.runtime.sendNativeMessage).
 - `runtime.restart`: Restarting the browser for an extension is not wired to Ladybird yet (host.runtime.restart).
 - `commands.openShortcutSettings`: Ladybird has no shortcut settings page yet (host.commands.openShortcutSettings).
