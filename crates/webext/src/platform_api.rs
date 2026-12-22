@@ -2568,11 +2568,7 @@ impl Dispatcher {
                 && !app.ends_with('.')
                 && !app.contains("..")
                 && app.bytes().all(|b| {
-                    let alnum = if allow_uppercase {
-                        b.is_ascii_alphanumeric()
-                    } else {
-                        b.is_ascii_lowercase() || b.is_ascii_digit()
-                    };
+                    let alnum = if allow_uppercase { b.is_ascii_alphanumeric() } else { b.is_ascii_lowercase() || b.is_ascii_digit() };
                     alnum || matches!(b, b'_' | b'.' | b'-')
                 });
             if !valid {
@@ -2586,13 +2582,9 @@ impl Dispatcher {
                     Ok(app) => app,
                     Err(e) => return reply(Err(e)),
                 };
-                self.host_call(
-                    call,
-                    "host.runtime.connectNative",
-                    json!({ "application": app, "portId": call.arg(1) }),
-                    reply,
-                    |_, v| Ok(v),
-                );
+                self.host_call(call, "host.runtime.connectNative", json!({ "application": app, "portId": call.arg(1) }), reply, |_, v| {
+                    Ok(v)
+                });
             }
             "sendNativeMessage" => {
                 let app = match validate_native_app("sendNativeMessage", false) {

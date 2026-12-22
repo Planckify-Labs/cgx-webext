@@ -395,7 +395,9 @@ fn many_concurrent_messages_are_each_answered_correctly() {
 
 #[test]
 fn runtime_connect_native_returns_port_and_disconnects_cleanly() {
-    let mut w = world!(r#"{"manifest_version":3,"name":"NativeTest","version":"1","background":{"service_worker":"bg.js"},"permissions":["nativeMessaging"]}"#);
+    let mut w = world!(
+        r#"{"manifest_version":3,"name":"NativeTest","version":"1","background":{"service_worker":"bg.js"},"permissions":["nativeMessaging"]}"#
+    );
     w.context(BG, ContextKind::Background, None, None);
     w.ok(
         BG,
