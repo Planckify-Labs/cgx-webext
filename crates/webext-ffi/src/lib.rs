@@ -468,7 +468,7 @@ pub unsafe extern "C" fn webext_content_scripts(
         return WebExtString::NULL;
     };
     guard(WebExtString::NULL, || {
-        let target = Target { url, is_top_frame, fallback_url: Some(fallback).filter(|f| !f.is_empty()) };
+        let target = Target::new(url, is_top_frame, Some(fallback).filter(|f| !f.is_empty()));
         handle
             .dispatcher
             .with_extension(id, |e| json_string(matching_content_scripts_json(&e.manifest, &target)))

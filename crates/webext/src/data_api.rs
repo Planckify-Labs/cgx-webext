@@ -1030,7 +1030,7 @@ impl Dispatcher {
                     .into_iter()
                     .filter(|id| {
                         self.with_extension(id, |e| {
-                            (!is_private || e.private_allowed) && e.permissions.has_api("cookies") && e.permissions.has_host(&url)
+                            (!is_private || e.private_allowed) && e.permissions.has_api("cookies") && e.permissions.has_cookies_of(&url)
                         })
                         .unwrap_or(false)
                     })
@@ -1143,7 +1143,7 @@ impl Dispatcher {
         if split_url(url).is_none() {
             return Err(ApiError::invalid(format!("Invalid url: '{url}'")));
         }
-        let allowed = self.with_ext(call, |e| Ok(e.permissions.has_host(url)))?;
+        let allowed = self.with_ext(call, |e| Ok(e.permissions.has_cookies_of(url)))?;
         if !allowed {
             return Err(ApiError::new(ErrorKind::PermissionDenied, format!("No host permissions for cookies at url: \"{url}\".")));
         }
@@ -1190,7 +1190,7 @@ impl Dispatcher {
                         .into_iter()
                         .filter(|c| {
                             let u = cookie_url_for(c);
-                            this.with_extension(&ext_id, |e| e.permissions.has_host(&u)).unwrap_or(false)
+                            this.with_extension(&ext_id, |e| e.permissions.has_cookies_of(&u)).unwrap_or(false)
                         })
                         .collect();
                     Ok(Value::Array(filtered))

@@ -287,6 +287,8 @@ pub struct Request {
     pub initiator_host: Option<String>,
     /// Host of the tab's top document, for `topDomains`.
     pub top_host: Option<String>,
+    /// The page the request is for, which is what the user's site rules go by. `None` when it is for none.
+    pub page: Option<String>,
     pub tab_id: i64,
     pub third_party: bool,
     /// Present once the response headers arrived: names lowercased.
@@ -330,6 +332,7 @@ impl Request {
             resource_type,
             initiator_host,
             top_host: None,
+            page: None,
             tab_id,
             third_party,
             response_headers: None,

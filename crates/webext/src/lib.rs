@@ -23,6 +23,7 @@ pub mod registry;
 pub mod render;
 pub mod resources;
 pub mod serve;
+pub mod site_rules;
 pub mod storage;
 pub mod store;
 pub mod ui;

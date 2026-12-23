@@ -1,6 +1,7 @@
 //! Serving an extension's files to the browser: URL → extension → file, with MIME types, the extension CSP, the
 //! `web_accessible_resources` rules and the scripts that give extension pages their `chrome.*` / `browser.*`.
 
+use crate::content_scripts::Target;
 use crate::dispatch::{Dispatcher, Extension};
 use crate::resources::{Initiator, is_web_accessible};
 
@@ -360,13 +361,20 @@ impl Dispatcher {
     /// `[{ "extensionId", "runAt", "world", "js": [{ "url", "source" }], "css": ["source", ...] }]`, in installation order
     /// and manifest order. Sources are inlined so the renderer needs no further round trips.
     pub fn content_script_bundles(&self, url: &str, is_top_frame: bool, fallback_url: Option<&str>) -> serde_json::Value {
-        use crate::content_scripts::{Target, matching_content_scripts};
+        self.content_script_bundles_in(&Target::new(url, is_top_frame, fallback_url))
+    }
+
+    /// [`Dispatcher::content_script_bundles`] for a document whose page and tab are known.
+    pub fn content_script_bundles_in(&self, target: &Target<'_>) -> serde_json::Value {
+        use crate::content_scripts::matching_content_scripts;
         use crate::manifest::{RunAt, ScriptWorld};
-        let target = Target { url, is_top_frame, fallback_url };
         let mut bundles = vec![];
         for id in self.installed_ids() {
             self.with_extension(&id, |ext| {
-                for (_, script) in matching_content_scripts(&ext.manifest, &target) {
+                if !crate::content_scripts::rules_allow(&ext.permissions, target) {
+                    return;
+                }
+                for (_, script) in matching_content_scripts(&ext.manifest, target) {
                     let js: Vec<serde_json::Value> = script
                         .js
                         .iter()
@@ -410,9 +418,14 @@ impl Dispatcher {
     /// [`crate::store::STORE_BRIDGE_KEY`]. It is called the same way, and the browser must only honour that bridge in documents
     /// it knows to be on the store's origin.
     pub fn content_script_programs(&self, url: &str, is_top_frame: bool, fallback_url: Option<&str>) -> serde_json::Value {
-        let bundles = self.content_script_bundles(url, is_top_frame, fallback_url);
+        self.content_script_programs_in(&Target::new(url, is_top_frame, fallback_url))
+    }
+
+    /// [`Dispatcher::content_script_programs`] for a document whose page and tab are known.
+    pub fn content_script_programs_in(&self, target: &Target<'_>) -> serde_json::Value {
+        let bundles = self.content_script_bundles_in(target);
         let mut programs = vec![];
-        if let Some(store) = crate::store::store_for_url(url) {
+        if let Some(store) = crate::store::store_for_url(target.url) {
             programs
                 .push(serde_json::json!({ "extensionId": crate::store::STORE_BRIDGE_KEY, "world": "MAIN_BRIDGE", "program": crate::store::store_program(store) }));
         }

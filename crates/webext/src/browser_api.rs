@@ -42,7 +42,9 @@ use crate::browser::{self, BrowserState, Change, Visibility, WINDOW_ID_CURRENT, 
 use crate::dispatch::{Dispatcher, Extension};
 use crate::host::*;
 use crate::manifest::{ActionKind, BackgroundKind, ContentScript, RunAt, ScriptWorld};
+use crate::permissions::SiteReach;
 use crate::registry::Member;
+use crate::site_rules::{SiteChoice, SiteRules};
 use crate::ui::{self, ActionProps, Icon, MenuTarget};
 use serde_json::{Map, Value, json};
 
@@ -281,8 +283,15 @@ impl Dispatcher {
         let exts = self.extensions.borrow();
         let e = exts.get(id)?;
         let perms = &e.permissions;
-        let access = |tab: i64, url: &str| perms.has_host_for_tab(tab, url);
-        let vis = Visibility { all_tabs: perms.has_api("tabs"), can_access: &access, firefox: is_firefox(e), private: e.private_allowed };
+        let access = |tab: i64, url: &str| perms.has_host_in(Some(tab), Some(url), url);
+        let off_limits = |url: &str| perms.site_rules().choice_for(url) == SiteChoice::Off;
+        let vis = Visibility {
+            all_tabs: perms.has_api("tabs"),
+            can_access: &access,
+            off_limits: &off_limits,
+            firefox: is_firefox(e),
+            private: e.private_allowed,
+        };
         Some(f(&vis))
     }
 
@@ -443,8 +452,7 @@ impl Dispatcher {
     /// | `command` | `extensionId, name, tabId?` | like `actionClicked`, or `null` |
     /// | `setShortcut` | `extensionId, name, shortcut` | `{ ok: true }` or `{ error }` |
     /// | `grantActiveTab` | `extensionId, tabId` | `null` |
-    /// | `originControls` | `extensionId, tabId?, url` | `{ noAccess, allDomains, whenClicked, alwaysOn, hasAccess, host }` or `null` (MV2) |
-    /// | `setSiteAccess` | `extensionId, url, always` | `null` |
+    /// | `setSiteRules` | `extensionId, rules` (see [`SiteRules::from_json`]) | `null` |
     /// | `bookmarksState` | `root` (a `BookmarkTreeNode`), `defaultParentId?` | `null`; fires `bookmarks.*` events |
     /// | `cookieChanged` | `cookie, removed, cause` | `null`; fires `cookies.onChanged` |
     /// | `idleState` | `idleSeconds` (0 below 15), `locked` | `null`; fires `idle.onStateChanged` |
@@ -475,20 +483,9 @@ impl Dispatcher {
                 }
                 Value::Null
             }
-            "originControls" => {
-                let url = args.get("url").and_then(Value::as_str).unwrap_or("");
-                self.extensions
-                    .borrow()
-                    .get(id)
-                    .and_then(|e| e.permissions.origin_controls(tab, url))
-                    .map(|controls| controls.to_json())
-                    .unwrap_or(Value::Null)
-            }
-            "setSiteAccess" => {
-                let url = args.get("url").and_then(Value::as_str).unwrap_or("");
-                let always = args.get("always").and_then(Value::as_bool).unwrap_or(true);
-                let changed = self.extensions.borrow_mut().get_mut(id).is_some_and(|e| e.permissions.set_site_access(url, always));
-                if changed {
+            "setSiteRules" => {
+                let rules = SiteRules::from_json(args.get("rules").unwrap_or(&Value::Null));
+                if self.extensions.borrow_mut().get_mut(id).is_some_and(|e| e.permissions.set_site_rules(rules)) {
                     self.persist_permissions(id);
                     self.ui_changed(id, "permissions");
                 }
@@ -583,6 +580,30 @@ impl Dispatcher {
         Ok(())
     }
 
+    /// How far the extension can get on `url` when the user's rules let it.
+    fn reach_of(e: &Extension, url: &str) -> SiteReach {
+        let target = crate::content_scripts::Target::new(url, true, None);
+        let by_other_means = e.permissions.has_api("declarativeNetRequest")
+            || !crate::content_scripts::matching_content_scripts(&e.manifest, &target).is_empty();
+        e.permissions.reach(url, by_other_means)
+    }
+
+    /// Whether the extension works on pages without being asked to: one open already shows a change of its rules only once
+    /// it is loaded again.
+    fn runs_by_itself(e: &Extension) -> bool {
+        !e.manifest.content_scripts.is_empty()
+            || ["declarativeNetRequest", "declarativeNetRequestWithHostAccess", "webRequest"].iter().any(|api| e.permissions.has_api(api))
+    }
+
+    /// Whether anything the extension does depends on the website the user is on, so that rules for websites mean something.
+    fn uses_websites(e: &Extension) -> bool {
+        const APIS: &[&str] = &["activeTab", "cookies", "declarativeNetRequest", "tabs", "webNavigation"];
+        !e.manifest.content_scripts.is_empty()
+            || !e.manifest.host_permissions.is_empty()
+            || !e.manifest.optional_host_permissions.is_empty()
+            || APIS.iter().any(|api| e.permissions.has_api(api))
+    }
+
     fn grant_active_tab(&self, id: &str, tab: i64) {
         let url = self.browser.borrow().tab(tab).map(|t| t.url.clone());
         if let (Some(url), Some(e)) = (url, self.extensions.borrow_mut().get_mut(id)) {
@@ -637,7 +658,7 @@ impl Dispatcher {
     }
 
     /// What the browser needs to draw every extension's toolbar button and menu entry, for `tab` (the active tab of the
-    /// window being drawn): `[{ id, name, version, icons, optionsUrl, siteAccess, action: { kind, title, badgeText,
+    /// window being drawn): `[{ id, name, version, icons, optionsUrl, siteReach, siteClicked, runsByItself, siteRules, usesWebsites, action: { kind, title, badgeText,
     /// badgeBackgroundColor, badgeTextColor, popupUrl, enabled, pinned, icon } }]`.
     pub fn ui_state(&self, tab: Option<i64>) -> Value {
         let url = tab.and_then(|t| self.browser.borrow().tab(t).map(|t| t.url.clone()));
@@ -649,13 +670,7 @@ impl Dispatcher {
                 .filter_map(|id| exts.get(id))
                 .map(|e| {
                     let m = &e.manifest;
-                    let site_access = match &url {
-                        None => "none",
-                        Some(u) if e.permissions.has_host(u) => "granted",
-                        Some(u) if tab.is_some_and(|t| e.permissions.has_host_for_tab(t, u)) => "granted",
-                        Some(_) if e.permissions.has_api("activeTab") => "on_click",
-                        Some(_) => "none",
-                    };
+                    let reach = url.as_deref().map_or(SiteReach::None, |u| Self::reach_of(e, u));
                     let options = if m.options_page.is_empty() { Value::Null } else { json!(format!("{}{}", e.base_url, ui::normalize_extension_path(&m.options_page, &e.base_url))) };
                     let a = &e.action;
                     json!({
@@ -665,7 +680,11 @@ impl Dispatcher {
                         "baseUrl": e.base_url,
                         "icons": m.icons.0.iter().map(|(s, p)| json!({ "size": s, "path": ui::normalize_extension_path(p, &e.base_url) })).collect::<Vec<_>>(),
                         "optionsUrl": options,
-                        "siteAccess": site_access,
+                        "siteReach": reach.as_str(),
+                        "siteClicked": tab.zip(url.as_deref()).is_some_and(|(tab, url)| e.permissions.was_clicked(tab, url)),
+                        "runsByItself": Self::runs_by_itself(e),
+                        "siteRules": e.permissions.site_rules().to_json(),
+                        "usesWebsites": Self::uses_websites(e),
                         "privateAllowed": e.private_allowed,
                         "canRunInPrivate": m.incognito != "not_allowed",
                         "action": {
@@ -900,7 +919,9 @@ impl Dispatcher {
     /// [`ui::menu_tree`]), one entry per extension with items that apply. The browser groups an extension's items under its
     /// name when there is more than one top-level item, as Chrome does.
     pub fn context_menu_items(&self, tab: Option<i64>, target: &MenuTarget) -> Value {
-        let private_tab = tab.is_some_and(|t| self.browser.borrow().tab(t).is_some_and(|t| t.incognito));
+        let (private_tab, url) = tab
+            .and_then(|t| self.browser.borrow().tab(t).map(|t| (t.incognito, t.url.clone())))
+            .unwrap_or((false, target.page_url.clone()));
         let exts = self.extensions.borrow();
         let mut ids: Vec<&String> = exts.keys().collect();
         ids.sort();
@@ -908,6 +929,8 @@ impl Dispatcher {
             ids.into_iter()
                 .filter_map(|id| exts.get(id))
                 .filter(|e| crate::dispatch::permission_granted(&e.permissions, "contextMenus") && (!private_tab || e.private_allowed))
+                // The menu of its own button stays whole.
+                .filter(|e| target.action || e.permissions.site_rules().choice_for(&url) != SiteChoice::Off)
                 .filter_map(|e| {
                     let items = ui::menu_tree(&e.menus, target, Self::action_kind(e));
                     (!items.is_empty()).then(|| json!({ "extensionId": e.id, "name": e.i18n.localize(&e.manifest.name), "items": items }))
@@ -1257,7 +1280,10 @@ impl Dispatcher {
                     if crate::store::store_for_url(&url).is_some() {
                         return false;
                     }
-                    this.extensions.borrow().get(&call2.extension_id).is_some_and(|e| e.permissions.has_host_for_tab(target.tab_id, &url))
+                    this.extensions
+                        .borrow()
+                        .get(&call2.extension_id)
+                        .is_some_and(|e| e.permissions.has_host_in(Some(target.tab_id), Some(&tab_url), &url))
                 };
                 let mut permitted = vec![];
                 for (id, url) in &chosen {
@@ -1631,8 +1657,9 @@ impl Dispatcher {
                     return reply(Err(ApiError::runtime("No active tab")));
                 };
                 let allowed = self.with_ext(call, |e| {
-                    Ok(e.permissions.has_host_for_tab(tab.id, &tab.url) && e.permissions.has_host_for_tab(tab.id, &tab.url)
-                        || e.permissions.grants_all_hosts())
+                    let (id, page) = (Some(tab.id), Some(tab.url.as_str()));
+                    Ok(e.permissions.has_host_in(id, page, &tab.url)
+                        || (e.permissions.grants_all_hosts() && e.permissions.rules_allow(id, page, &tab.url)))
                 });
                 if !matches!(allowed, Ok(true)) {
                     return reply(Err(ApiError::runtime("Either the '<all_urls>' or 'activeTab' permission is required.")));
@@ -2518,6 +2545,49 @@ mod tests {
         assert!(run(&d).is_ok(), "same origin keeps the grant");
         b.navigate(10, "https://elsewhere.test/");
         assert_eq!(run(&d).unwrap_err().message, CANNOT_ACCESS);
+    }
+
+    #[test]
+    fn the_users_site_rules_hold_back_scripts_tabs_and_menus() {
+        let (d, b) = setup(
+            r#"{"manifest_version":3,"name":"x","version":"1","permissions":["tabs","scripting","contextMenus","activeTab"],
+                "host_permissions":["<all_urls>"],"content_scripts":[{"matches":["<all_urls>"],"js":["cs.js"],"all_frames":true}],"action":{}}"#,
+            &[("cs.js", "1")],
+        );
+        call(&d, "contextMenus.create", vec![json!({"id": "m", "title": "M"})]).unwrap();
+        let rules = |rules: Value| d.host_event("setSiteRules", &json!({"extensionId": ID, "rules": rules}));
+        let runs = |url: &str, page: Option<&str>| {
+            let target = crate::content_scripts::Target {
+                page_url: page,
+                tab_id: Some(10),
+                ..crate::content_scripts::Target::new(url, page.is_none(), None)
+            };
+            d.content_script_programs_in(&target) != json!([])
+        };
+        let run = || call(&d, "scripting.executeScript", vec![json!({"target": {"tabId": 10}, "__funcSource": "() => 1"})]).is_ok();
+        let url_seen = || call(&d, "tabs.get", vec![json!(10)]).unwrap().get("url").is_some();
+        let menu = || d.host_event("contextMenuItems", &json!({"tabId": 10, "pageUrl": "https://a.test/"})) != json!([]);
+        assert!(runs("https://a.test/", None) && run() && url_seen() && menu());
+
+        rules(json!({"sites": {"a.test": "off"}}));
+        assert!(!runs("https://a.test/", None) && !run() && !url_seen() && !menu());
+        assert!(!runs("https://cdn.test/f", Some("https://a.test/")), "nor in a frame of that page");
+        assert!(runs("https://b.test/", None) && !runs("https://a.test/f", Some("https://b.test/")));
+        d.host_event("actionClicked", &json!({"extensionId": ID, "tabId": 10}));
+        assert!(!run() && !runs("https://a.test/", None), "a click does not lift it");
+        assert_eq!(d.host_event("uiState", &json!({"tabId": 10}))[0]["siteReach"], "always");
+
+        rules(json!({"onlyListed": true, "sites": {"a.test": "on"}}));
+        assert!(runs("https://a.test/", None) && runs("https://cdn.test/f", Some("https://a.test/")) && run() && url_seen());
+        assert!(!runs("https://b.test/", None) && !runs("https://a.test/f", Some("https://b.test/")));
+
+        rules(json!({"sites": {"a.test": "click"}}));
+        assert!(!runs("https://a.test/", None) && !run() && menu());
+        d.host_event("actionClicked", &json!({"extensionId": ID, "tabId": 10}));
+        assert!(runs("https://a.test/", None) && run());
+        b.navigate(10, "https://elsewhere.test/");
+        b.navigate(10, "https://a.test/");
+        assert!(!run(), "the visit is over");
     }
 
     #[test]

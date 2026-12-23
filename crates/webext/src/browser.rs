@@ -224,6 +224,8 @@ pub struct Visibility<'a> {
     pub all_tabs: bool,
     /// Host permissions and `activeTab` grants, per tab URL.
     pub can_access: &'a dyn Fn(i64, &str) -> bool,
+    /// Pages the user keeps the extension off, which not even the `tabs` permission shows it.
+    pub off_limits: &'a dyn Fn(&str) -> bool,
     /// Firefox-style extensions get Firefox's extra `Tab` fields.
     pub firefox: bool,
     /// Allowed in private windows: without it, private windows and their tabs do not exist for the extension.
@@ -240,7 +242,7 @@ impl Visibility<'_> {
     }
 
     pub fn sees_url(&self, tab: &TabState) -> bool {
-        self.all_tabs || (self.can_access)(tab.id, &tab.url)
+        (self.all_tabs && !(self.off_limits)(&tab.url)) || (self.can_access)(tab.id, &tab.url)
     }
 }
 
@@ -706,7 +708,7 @@ mod tests {
     }
 
     fn sees_all() -> Visibility<'static> {
-        Visibility { all_tabs: true, can_access: &|_, _| false, firefox: false, private: true }
+        Visibility { all_tabs: true, can_access: &|_, _| false, off_limits: &|_| false, firefox: false, private: true }
     }
 
     #[test]
@@ -723,7 +725,13 @@ mod tests {
     #[test]
     fn tab_objects_hide_urls_without_permission() {
         let s = two_windows();
-        let none = Visibility { all_tabs: false, can_access: &|_, url| url.starts_with("https://b.test"), firefox: false, private: true };
+        let none = Visibility {
+            all_tabs: false,
+            can_access: &|_, url| url.starts_with("https://b.test"),
+            off_limits: &|_| false,
+            firefox: false,
+            private: true,
+        };
         let a = tab_json(s.tab(10).unwrap(), &none);
         assert!(a.get("url").is_none() && a.get("title").is_none());
         let b = tab_json(s.tab(11).unwrap(), &none);
@@ -757,7 +765,7 @@ mod tests {
         let mixed = query(&with_page, &json!({"url": ["chrome-extension://abc/*", "*://c.test/*"]}), None, &v).unwrap();
         assert_eq!(mixed.iter().map(|t| t["id"].as_i64().unwrap()).collect::<Vec<_>>(), vec![11, 20]);
         // Without permission to see URLs, a URL filter matches nothing.
-        let blind = Visibility { all_tabs: false, can_access: &|_, _| false, firefox: false, private: true };
+        let blind = Visibility { all_tabs: false, can_access: &|_, _| false, off_limits: &|_| false, firefox: false, private: true };
         assert!(query(&s, &json!({"url": "<all_urls>"}), None, &blind).unwrap().is_empty());
     }
 
@@ -833,7 +841,7 @@ mod tests {
         let changes = diff(&old, &new);
         assert!(changes.contains(&Change::TabLeftOrigin(10)));
         let update = changes.iter().find(|c| matches!(c, Change::TabUpdated { .. })).unwrap();
-        let blind = Visibility { all_tabs: false, can_access: &|_, _| false, firefox: false, private: true };
+        let blind = Visibility { all_tabs: false, can_access: &|_, _| false, off_limits: &|_| false, firefox: false, private: true };
         assert!(event_for(update, &new, &blind).is_none());
         let (name, args) = event_for(update, &new, &sees_all()).unwrap();
         assert_eq!(name, "tabs.onUpdated");

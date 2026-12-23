@@ -108,11 +108,19 @@ permission trimming and error messages. The browser has three duties:
    with every argument and result is at the top of `crates/webext/src/browser_api.rs`. Calls without the `host.` prefix
    (`cookies.*`, ...) are APIs that are still delegated wholesale; answer them with "<name> is not implemented yet".
 3. **Draw the extension UI and report what the user does.** `webext_host_event` with `uiState` (toolbar buttons: icon,
-   title, badge text and colours, popup URL, enabled, pinned, site access), `contextMenuItems` (the extension items for a
+   title, badge text and colours, popup URL, enabled, pinned, `siteReach`, `siteRules`), `contextMenuItems` (the extension items for a
    context menu about to open), `commands` (shortcuts to register). Report `actionClicked` (answer: a popup URL to open, or
    the core already fired `action.onClicked`), `contextMenuClicked`, `command`, `setActionPinned`. Each of these grants
    `activeTab` for the tab as the browsers do. The core asks you to redraw with the event `__ui.changed` (through
    `dispatch_event`; it is not for extension contexts).
+
+**The websites an extension may run on.** `webext_host_event` with `setSiteRules` `{extensionId, rules}` replaces the user's
+rules, `{onlyListed, sites: {"example.com": "on" | "click" | "off"}, revision}`; the core keeps them. They go by the page a
+document or a request is part of, so say which that is: fill `page_url` and `tab_id` of `content_scripts::Target` and ask
+`content_script_programs_in`. A frame asked about without its page is judged by its own address. Before you make a context
+for a content script, ask `content_scripts::rules_allow` too. Requests carry their page in `initiator`, with `frameId` and
+`parentFrameId`. `uiState` tells `siteReach` (what the manifest allows on the page: `none`, `click`, `always`),
+`siteClicked`, `runsByItself` and `usesWebsites`. Cookies have no port, so a rule for any port of a host counts for them.
 
 `host.scripting.inject` asks you to evaluate `code` as a classic script of each listed frame's document, in the extension's
 content-script context (create it first with `setupProgram`, a content-script program without scripts, if the document has

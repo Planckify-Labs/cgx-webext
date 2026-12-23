@@ -263,7 +263,7 @@ fn content_script_matching_never_panics_on_odd_urls() {
     for _ in 0..20_000 {
         let url = nasty_text(&mut rng);
         let fallback = nasty_text(&mut rng);
-        let target = Target { url: &url, is_top_frame: rng.below(2) == 0, fallback_url: Some(&fallback) };
+        let target = Target::new(&url, rng.below(2) == 0, Some(&fallback));
         let _ = matching_content_scripts(&manifest, &target);
     }
 }
