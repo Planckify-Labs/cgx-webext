@@ -119,6 +119,34 @@ content-script context (create it first with `setupProgram`, a content-script pr
 none), and to hand the completion value to the context's reporter; see `bridge.__cgxReport` in `crates/webext/src/serve.rs`
 and `ExtensionBridge::run_injection` in Ladybird.
 
+**Bookmarks, notifications, offscreen documents, cookies and idle time** belong to the browser in the same way. An extension
+is told that something worked only after the browser has answered, so answer when it is done, or with an error.
+
+| Primitive | Arguments | Answer |
+|---|---|---|
+| `host.bookmarks.create` | `parentId`, `index`, `title`, `url` (none for a folder) | `{id, index?, dateAdded?}` |
+| `host.bookmarks.update` | `id`, `title?`, `url?` | `null` |
+| `host.bookmarks.move` | `id`, `parentId`, `index` (counted without the node itself) | `{index?}`, where it really went |
+| `host.bookmarks.remove` | `id`, `recursive` | `null` |
+| `host.notifications.show` | the options, `notificationId`, `icon?` (the bytes of a packaged icon); the same id replaces | `null` |
+| `host.notifications.clear` | `notificationId` | `null` |
+| `host.offscreen.create` | `url`, `reasons` | `null`, once the document has loaded |
+| `host.offscreen.close` | none | `null` |
+
+Report with `webext_host_event`:
+
+- `bookmarksState` `{root, defaultParentId?}`: the whole tree, before the first extension runs and after each change. The core
+  compares it with the last one and fires `bookmarks.onCreated/onRemoved/onChanged/onMoved`; a change made for an extension
+  is not reported twice.
+- `cookieChanged` `{cookie, removed, cause}`. A cookie of a private session has `storeId` `"1"` and reaches only extensions
+  allowed there.
+- `idleState` `{idleSeconds, locked}`: when the user has been idle for 15 seconds and for each interval extensions asked for,
+  when they are back, and when the screen is locked or unlocked. The core sends `__idle.changed` (through `dispatch_event`)
+  when an interval changes. `Dispatcher::idle_interval` and `wants_cookie_changes` tell whether anyone listens.
+- `notificationEvent` `{extensionId, notificationId, event, byUser?, buttonIndex?}`, where `event` is `shown`, `clicked`,
+  `buttonClicked` or `closed`.
+- `offscreenClosed` `{extensionId}`: the document went away by itself.
+
 *Ladybird:* `UI/Qt/ExtensionsUI.cpp` (snapshot, primitives, toolbar, panel, popups, shortcuts),
 `LibWebView/WebContentPage.cpp` (frames and injection across processes), `LibWebView/ViewImplementation.cpp` (extension
 items in page context menus), `LibWeb/Internals/ExtensionBridge.cpp` (running injected code).

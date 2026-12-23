@@ -25,6 +25,14 @@
 //! | `host.windows.remove` | `windowId` | `null` |
 //! | `host.action.openPopup` | `windowId?, popupUrl` | `null` |
 //! | `host.runtime.reload` | (none) | `null` |
+//! | `host.bookmarks.create` | `parentId, index, title, url?` (no `url`: a folder) | `{ id, index?, dateAdded? }` |
+//! | `host.bookmarks.update` | `id, title?, url?` | `null` |
+//! | `host.bookmarks.move` | `id, parentId, index` | `{ index? }`, where it went |
+//! | `host.bookmarks.remove` | `id, recursive` | `null` |
+//! | `host.notifications.show` | the options, `notificationId, type, title, message, iconUrl, icon?`; the same id replaces | `null` |
+//! | `host.notifications.clear` | `notificationId` | `null` |
+//! | `host.offscreen.create` | `url, reasons` | `null` once the page has loaded |
+//! | `host.offscreen.close` | (none) | `null` |
 //!
 //! The host must report the new snapshot before it answers a primitive that changed it, so that the result (a `tabs.Tab`,
 //! a `windows.Window`) reflects the change. Primitives carry the calling extension's id in `ApiCall::extension_id`; the core
@@ -437,6 +445,11 @@ impl Dispatcher {
     /// | `grantActiveTab` | `extensionId, tabId` | `null` |
     /// | `originControls` | `extensionId, tabId?, url` | `{ noAccess, allDomains, whenClicked, alwaysOn, hasAccess, host }` or `null` (MV2) |
     /// | `setSiteAccess` | `extensionId, url, always` | `null` |
+    /// | `bookmarksState` | `root` (a `BookmarkTreeNode`), `defaultParentId?` | `null`; fires `bookmarks.*` events |
+    /// | `cookieChanged` | `cookie, removed, cause` | `null`; fires `cookies.onChanged` |
+    /// | `idleState` | `idleSeconds` (0 below 15), `locked` | `null`; fires `idle.onStateChanged` |
+    /// | `notificationEvent` | `extensionId, notificationId, event, byUser?, buttonIndex?` | `null`; fires `notifications.*` |
+    /// | `offscreenClosed` | `extensionId` | `null` |
     pub fn host_event(&self, name: &str, args: &Value) -> Value {
         let id = args.get("extensionId").and_then(Value::as_str).unwrap_or("");
         let tab = args.get("tabId").and_then(Value::as_i64);
@@ -1825,6 +1838,7 @@ impl Dispatcher {
             }
             "runtime.getContexts" => {
                 let filter = call.arg(0).clone();
+                let offscreen = self.platform.borrow().offscreen.get(&call.extension_id).map(|doc| doc.url.clone());
                 let mut list: Vec<Value> = {
                     let bus = self.bus.borrow();
                     let state = self.browser.borrow();
@@ -1834,6 +1848,7 @@ impl Dispatcher {
                             let kind = match (c.kind, c.tab_id) {
                                 (ContextKind::Background, _) => "BACKGROUND",
                                 (_, Some(_)) => "TAB",
+                                _ if offscreen.is_some() && c.url == offscreen => "OFFSCREEN_DOCUMENT",
                                 _ => "POPUP",
                             };
                             let url = c.url.clone().unwrap_or_default();
@@ -1851,15 +1866,16 @@ impl Dispatcher {
                         })
                         .collect()
                 };
-                if let Some(doc) = self.platform.borrow().offscreen.get(&call.extension_id).cloned() {
+                // Its page has not called an API yet.
+                if let Some(url) = offscreen.filter(|_| !list.iter().any(|c| c["contextType"] == "OFFSCREEN_DOCUMENT")) {
                     list.push(json!({
                         "contextType": "OFFSCREEN_DOCUMENT",
                         "contextId": "00000000-0000-4000-8000-000000000001",
                         "tabId": -1,
                         "windowId": -1,
                         "frameId": 0,
-                        "documentUrl": doc.url,
-                        "documentOrigin": browser::origin_of(&doc.url),
+                        "documentUrl": url,
+                        "documentOrigin": browser::origin_of(&url),
                         "incognito": false,
                     }));
                 }

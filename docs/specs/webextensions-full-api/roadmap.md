@@ -16,8 +16,8 @@ In order of what it unblocks for real extensions, from running the 15 extensions
 | 1 | `navigator.serviceWorker` for extension pages: MV3 pages talk to their background service worker through `controller.postMessage` and `clients` (the background runs as a page here) | E | Stylus (popup is blank), other MV3 extensions that message their worker directly |
 | 2 | `downloads` primitives in Ladybird: `host.downloads.download`, `open`, `show`, `showDefaultFolder`, `removeFile`, `getFileIcon` | H | 6 members; Video DownloadHelper's downloads, export features of many extensions |
 | 3 | `tts` through the system speech engine: `host.tts.speak`, `stop`, `pause`, `resume`, `getVoices` | H | 5 members; Read Aloud (falls back to asking for a cloud voice account) |
-| 4 | Notifications shown by Ladybird: `host.notifications.show`, `clear` | H | 3 members that are accepted today but show nothing; very widely used |
-| 5 | Offscreen documents: `host.offscreen.create`, `close` | H | 2 members accepted today with no document created; MV3 extensions that parse DOM or play audio off-screen |
+| 4 | Notifications shown by Ladybird: `host.notifications.show`, `clear` (done in Zendia) | H | 3 members, which fail until then; very widely used |
+| 5 | Offscreen documents: `host.offscreen.create`, `close` (done in Zendia) | H | 2 members, which fail until then; MV3 extensions that parse DOM or play audio off-screen |
 | 6 | Track whether an extension was loaded unpacked; send `declarativeNetRequest.onRuleMatchedDebug` only to unpacked ones, as Chrome does | C | AdGuard (Chrome store build) counts blocked requests correctly; it blocks already |
 | 7 | OneTab: its background receives the page's `corePing` message but never answers (cause not found yet) | ? | OneTab's tab list page |
 | 8 | `identity` sign-in window (`launchWebAuthFlow`) and `sidePanel.open` | H | sign-in to cloud features; side-panel extensions |

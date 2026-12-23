@@ -145,8 +145,8 @@ These work, tested in this build:
 
 These do not work yet:
 
-- The members listed under "Waiting for the browser" in [COVERAGE.md](COVERAGE.md): `downloads`, `tts`, notifications
-  (accepted but not shown), offscreen documents, `identity` sign-in, `sidePanel.open`, `system.*` and a few more.
+- The members listed under "Waiting for the browser" in [COVERAGE.md](COVERAGE.md): `downloads`, `tts`, notifications,
+  offscreen documents, changes to `bookmarks`, `identity` sign-in, `sidePanel.open`, `system.*` and a few more.
 - `navigator.serviceWorker` in extension pages, which MV3 extensions such as Stylus use to reach their background.
 - Requests made by workers and WebSocket connections are not shown to extensions yet, so an ad blocker does not filter
   them. Requests of pages and frames are: uBlock Origin and uBlock Origin Lite block ads (see

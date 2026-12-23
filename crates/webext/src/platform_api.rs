@@ -5,6 +5,7 @@
 //! `contextMenus` rest, and `commands.openShortcutSettings`.
 
 use crate::dispatch::Dispatcher;
+use crate::encoding::base64_encode;
 use crate::host::*;
 use crate::manifest::{ContentScript, RunAt, ScriptWorld};
 use crate::match_pattern::{MatchDialect, MatchPattern, split_url};
@@ -164,23 +165,34 @@ impl NotificationStore {
 
 // ---- Idle ----------------------------------------------------------------------------------------------------------
 
+/// `idle.setDetectionInterval`'s default.
+const DEFAULT_IDLE_INTERVAL: u64 = 60;
+/// The shortest interval an extension may ask for, in seconds. The user counts as active below it.
+const MIN_IDLE_INTERVAL: u64 = 15;
+
 #[derive(Debug, Default)]
 pub struct IdleState {
-    pub idle_seconds: u64,
+    /// When the user last did something, while they are idle (for at least [`MIN_IDLE_INTERVAL`]).
+    pub idle_since_ms: Option<i64>,
     pub locked: bool,
     pub intervals: HashMap<String, u64>,
     pub last_reported: HashMap<String, String>,
 }
 
 impl IdleState {
-    pub fn state_for(&self, interval: u64) -> &'static str {
+    pub fn state_for(&self, interval: u64, now_ms: i64) -> &'static str {
+        let idle_ms = self.idle_since_ms.map_or(0, |since| (now_ms - since).max(0) as u64);
         if self.locked {
             "locked"
-        } else if self.idle_seconds >= interval {
+        } else if idle_ms >= interval * 1000 {
             "idle"
         } else {
             "active"
         }
+    }
+
+    fn interval_of(&self, ext_id: &str) -> u64 {
+        self.intervals.get(ext_id).copied().unwrap_or(DEFAULT_IDLE_INTERVAL)
     }
 }
 
@@ -697,19 +709,20 @@ impl Dispatcher {
             "idleState" => {
                 let secs = args.get("idleSeconds").and_then(Value::as_u64).unwrap_or(0);
                 let locked = args.get("locked").and_then(Value::as_bool).unwrap_or(false);
+                let now = self.host.now_ms();
                 let mut to_fire = vec![];
                 {
                     let mut p = self.platform.borrow_mut();
-                    p.idle.idle_seconds = secs;
+                    p.idle.idle_since_ms = (secs >= MIN_IDLE_INTERVAL).then(|| now - secs as i64 * 1000);
                     p.idle.locked = locked;
                     for ext_id in self.installed_ids() {
                         if !self.with_extension(&ext_id, |e| e.permissions.has_api("idle")).unwrap_or(false) {
                             continue;
                         }
-                        let interval = p.idle.intervals.get(&ext_id).copied().unwrap_or(60);
-                        let st = p.idle.state_for(interval);
-                        let prev = p.idle.last_reported.get(&ext_id).map(String::as_str);
-                        if prev != Some(st) {
+                        let st = p.idle.state_for(p.idle.interval_of(&ext_id), now);
+                        // Nothing reported yet means active, so the first report of an active user is no change.
+                        let prev = p.idle.last_reported.get(&ext_id).map_or("active", String::as_str);
+                        if prev != st {
                             p.idle.last_reported.insert(ext_id.clone(), st.to_string());
                             to_fire.push((ext_id, st));
                         }
@@ -727,8 +740,11 @@ impl Dispatcher {
                     "clicked" => self.host.dispatch_event(id, "notifications.onClicked", vec![json!(notif_id)]),
                     "closed" => {
                         let by_user = args.get("byUser").and_then(Value::as_bool).unwrap_or(false);
-                        self.platform.borrow_mut().notifications.active.remove(&(id.to_string(), notif_id.to_string()));
-                        self.host.dispatch_event(id, "notifications.onClosed", vec![json!(notif_id), json!(by_user)]);
+                        // One the extension cleared itself is gone already, and its onClosed fired.
+                        let was_shown = self.platform.borrow_mut().notifications.active.remove(&(id.to_string(), notif_id.to_string()));
+                        if was_shown.is_some() {
+                            self.host.dispatch_event(id, "notifications.onClosed", vec![json!(notif_id), json!(by_user)]);
+                        }
                     }
                     "buttonClicked" => {
                         let idx = args.get("buttonIndex").and_then(Value::as_i64).unwrap_or(0);
@@ -742,6 +758,11 @@ impl Dispatcher {
                     }
                     _ => {}
                 }
+                Some(Value::Null)
+            }
+            // The page closed itself, crashed, or went with its extension.
+            "offscreenClosed" => {
+                self.platform.borrow_mut().offscreen.remove(id);
                 Some(Value::Null)
             }
             "omniboxEvent" => {
@@ -863,34 +884,18 @@ impl Dispatcher {
                 let Some(message) = opts.get("message").and_then(Value::as_str) else {
                     return reply(Err(ApiError::invalid("options.message is required")));
                 };
-                let base_url = self.with_ext(call, |e| Ok(e.base_url.clone())).unwrap_or_default();
-                let icon_url = opts
-                    .get("iconUrl")
-                    .and_then(Value::as_str)
-                    .map(|p| {
-                        if p.contains("://") || p.starts_with("data:") {
-                            p.to_string()
-                        } else {
-                            format!("{base_url}{}", ui::normalize_extension_path(p, &base_url))
-                        }
-                    })
-                    .unwrap_or_default();
                 let notif_id = explicit_id.filter(|s| !s.is_empty()).unwrap_or_else(|| self.platform.borrow_mut().notifications.fresh_id());
-                let mut normalized = opts.clone();
-                normalized["type"] = json!(kind);
-                normalized["title"] = json!(title);
-                normalized["message"] = json!(message);
-                normalized["iconUrl"] = json!(icon_url);
-                normalized["notificationId"] = json!(notif_id);
-                self.platform.borrow_mut().notifications.active.insert((call.extension_id.clone(), notif_id.clone()), normalized.clone());
-                let hc = ApiCall {
-                    extension_id: call.extension_id.clone(),
-                    function: "host.notifications.show".into(),
-                    args: vec![normalized],
-                    caller: call.caller.clone(),
-                };
-                self.host.call_browser(&hc, Box::new(|_| {}));
-                reply(Ok(json!(notif_id)));
+                let mut options = opts.clone();
+                options["type"] = json!(kind);
+                options["title"] = json!(title);
+                options["message"] = json!(message);
+                let payload = self.notification_payload(call, &notif_id, &options);
+                let key = (call.extension_id.clone(), notif_id);
+                self.host_call(call, "host.notifications.show", payload, reply, move |this, _| {
+                    let shown_id = json!(key.1);
+                    this.platform.borrow_mut().notifications.active.insert(key, options);
+                    Ok(shown_id)
+                });
             }
             "update" => {
                 let Some(notif_id) = call.arg(0).as_str() else {
@@ -900,50 +905,48 @@ impl Dispatcher {
                 if !opts.is_object() {
                     return reply(Err(ApiError::invalid("options must be an object")));
                 }
-                let updated = {
-                    let mut p = self.platform.borrow_mut();
-                    match p.notifications.active.get_mut(&(call.extension_id.clone(), notif_id.to_string())) {
-                        Some(existing) => {
-                            if let (Some(dst), Some(src)) = (existing.as_object_mut(), opts.as_object()) {
-                                for (k, v) in src {
-                                    dst.insert(k.clone(), v.clone());
-                                }
-                            }
-                            Some(existing.clone())
-                        }
-                        None => None,
-                    }
+                let key = (call.extension_id.clone(), notif_id.to_string());
+                let Some(mut options) = self.platform.borrow().notifications.active.get(&key).cloned() else {
+                    return reply(Ok(json!(false)));
                 };
-                if let Some(updated) = updated {
-                    let hc = ApiCall {
-                        extension_id: call.extension_id.clone(),
-                        function: "host.notifications.show".into(),
-                        args: vec![updated],
-                        caller: call.caller.clone(),
-                    };
-                    self.host.call_browser(&hc, Box::new(|_| {}));
-                    reply(Ok(json!(true)));
-                } else {
-                    reply(Ok(json!(false)));
+                for (k, v) in opts.as_object().into_iter().flatten() {
+                    options[k] = v.clone();
                 }
+                let payload = self.notification_payload(call, notif_id, &options);
+                self.host_call(call, "host.notifications.show", payload, reply, move |this, _| {
+                    this.platform.borrow_mut().notifications.active.insert(key, options);
+                    Ok(json!(true))
+                });
             }
             "clear" => {
                 let Some(notif_id) = call.arg(0).as_str() else {
                     return reply(Err(ApiError::invalid("notificationId must be a string")));
                 };
-                let existed =
-                    self.platform.borrow_mut().notifications.active.remove(&(call.extension_id.clone(), notif_id.to_string())).is_some();
-                if existed {
-                    let hc = ApiCall {
-                        extension_id: call.extension_id.clone(),
-                        function: "host.notifications.clear".into(),
-                        args: vec![json!({ "notificationId": notif_id })],
-                        caller: call.caller.clone(),
-                    };
-                    self.host.call_browser(&hc, Box::new(|_| {}));
-                    self.host.dispatch_event(&call.extension_id, "notifications.onClosed", vec![json!(notif_id), json!(false)]);
-                }
-                reply(Ok(json!(existed)));
+                let key = (call.extension_id.clone(), notif_id.to_string());
+                // Taken out first: the browser reports the closing too, and onClosed fires once.
+                let Some(options) = self.platform.borrow_mut().notifications.active.remove(&key) else {
+                    return reply(Ok(json!(false)));
+                };
+                let hc = ApiCall {
+                    extension_id: call.extension_id.clone(),
+                    function: "host.notifications.clear".into(),
+                    args: vec![json!({ "notificationId": notif_id })],
+                    caller: call.caller.clone(),
+                };
+                let this = self.clone();
+                self.host.call_browser(
+                    &hc,
+                    Box::new(move |result| match result {
+                        Ok(_) => {
+                            this.host.dispatch_event(&key.0, "notifications.onClosed", vec![json!(key.1), json!(false)]);
+                            reply(Ok(json!(true)));
+                        }
+                        Err(e) => {
+                            this.platform.borrow_mut().notifications.active.insert(key, options);
+                            reply(Err(ApiError::runtime(e.message)));
+                        }
+                    }),
+                );
             }
             "getAll" => {
                 let mut out = Map::new();
@@ -959,7 +962,49 @@ impl Dispatcher {
         }
     }
 
+    /// What the browser needs to show a notification: the extension's options, the icon's absolute URL, and the icon itself
+    /// (`icon`: `{ kind: "encoded", mime, data }`) when it is in the package or a `data:` URL.
+    fn notification_payload(&self, call: &ApiCall, notif_id: &str, options: &Value) -> Value {
+        let mut payload = options.clone();
+        payload["notificationId"] = json!(notif_id);
+        let path = options.get("iconUrl").and_then(Value::as_str).unwrap_or("");
+        let encoded = |mime: &str, data: String| json!({ "kind": "encoded", "mime": mime, "data": data });
+        let (url, icon) = if path.is_empty() {
+            (String::new(), None)
+        } else if let Some(data_url) = path.strip_prefix("data:") {
+            let icon = data_url.split_once(";base64,").map(|(mime, data)| encoded(mime, data.to_string()));
+            (path.to_string(), icon)
+        } else {
+            self.with_ext(call, |e| {
+                if path.contains("://") && !path.starts_with(&e.base_url) {
+                    return Ok((path.to_string(), None));
+                }
+                let file = ui::normalize_extension_path(path, &e.base_url);
+                let icon = e.files.get(&file).map(|bytes| encoded(crate::serve::mime_for_path(&file), base64_encode(bytes)));
+                Ok((format!("{}{file}", e.base_url), icon))
+            })
+            .unwrap_or_default()
+        };
+        payload["iconUrl"] = json!(url);
+        if let Some(icon) = icon {
+            payload["icon"] = icon;
+        }
+        payload
+    }
+
     // ---- idle -------------------------------------------------------------------------------------------------------
+
+    /// How long the user must be idle, in seconds, for `ext_id` to hear of it; `None` without the `idle` permission. The
+    /// browser watches for the intervals of the extensions that are enabled, and for none when there are none.
+    pub fn idle_interval(&self, ext_id: &str) -> Option<u64> {
+        let allowed = self.with_extension(ext_id, |e| e.permissions.has_api("idle")).unwrap_or(false);
+        allowed.then(|| self.platform.borrow().idle.interval_of(ext_id))
+    }
+
+    /// Whether `ext_id` may hear of cookie changes, so that the browser reports them.
+    pub fn wants_cookie_changes(&self, ext_id: &str) -> bool {
+        self.with_extension(ext_id, |e| e.permissions.has_api("cookies")).unwrap_or(false)
+    }
 
     fn idle_api(&self, op: &str, call: &ApiCall) -> ApiResult {
         match op {
@@ -970,7 +1015,7 @@ impl Dispatcher {
                 if secs < 15 {
                     return Err(ApiError::invalid("detectionIntervalInSeconds must be at least 15"));
                 }
-                Ok(json!(self.platform.borrow().idle.state_for(secs as u64)))
+                Ok(json!(self.platform.borrow().idle.state_for(secs as u64, self.host.now_ms())))
             }
             "setDetectionInterval" => {
                 let Some(secs) = call.arg(0).as_i64() else {
@@ -980,6 +1025,8 @@ impl Dispatcher {
                     return Err(ApiError::invalid("intervalInSeconds must be at least 15"));
                 }
                 self.platform.borrow_mut().idle.intervals.insert(call.extension_id.clone(), secs as u64);
+                // The browser has to watch for this interval too.
+                self.host.dispatch_event(&call.extension_id, "__idle.changed", vec![]);
                 Ok(Value::Null)
             }
             _ => Err(ApiError::new(ErrorKind::Unhandled, format!("idle.{op}"))),
@@ -1512,10 +1559,18 @@ impl Dispatcher {
                 let Some(justification) = params.get("justification").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
                     return reply(Err(ApiError::invalid("parameters.justification is required")));
                 };
-                let full_url = self
-                    .with_ext(call, |e| Ok(format!("{}{}", e.base_url, ui::normalize_extension_path(url, &e.base_url))))
-                    .unwrap_or_else(|_| url.to_string());
+                let page = self.with_ext(call, |e| {
+                    let file = ui::normalize_extension_path(url, &e.base_url);
+                    let suffix = url.find(['?', '#']).map_or("", |at| &url[at..]);
+                    Ok(e.files.contains(&file).then(|| format!("{}{file}{suffix}", e.base_url)))
+                });
+                let full_url = match page {
+                    Ok(Some(url)) => url,
+                    Ok(None) => return reply(Err(ApiError::runtime("Page failed to load."))),
+                    Err(e) => return reply(Err(e)),
+                };
                 let doc = OffscreenDoc { url: full_url.clone(), reasons: reasons.clone(), justification: justification.to_string() };
+                // There from now on, so that a second call while it loads is refused.
                 self.platform.borrow_mut().offscreen.insert(call.extension_id.clone(), doc);
                 let hc = ApiCall {
                     extension_id: call.extension_id.clone(),
@@ -1523,21 +1578,23 @@ impl Dispatcher {
                     args: vec![json!({ "url": full_url, "reasons": reasons })],
                     caller: call.caller.clone(),
                 };
-                self.host.call_browser(&hc, Box::new(|_| {}));
-                reply(Ok(Value::Null));
+                let (this, ext_id) = (self.clone(), call.extension_id.clone());
+                self.host.call_browser(
+                    &hc,
+                    Box::new(move |result| match result {
+                        Ok(_) => reply(Ok(Value::Null)),
+                        Err(e) => {
+                            this.platform.borrow_mut().offscreen.remove(&ext_id);
+                            reply(Err(ApiError::runtime(e.message)));
+                        }
+                    }),
+                );
             }
             "closeDocument" => {
                 if self.platform.borrow_mut().offscreen.remove(&call.extension_id).is_none() {
                     return reply(Err(ApiError::runtime("No current offscreen document.")));
                 }
-                let hc = ApiCall {
-                    extension_id: call.extension_id.clone(),
-                    function: "host.offscreen.close".into(),
-                    args: vec![json!({})],
-                    caller: call.caller.clone(),
-                };
-                self.host.call_browser(&hc, Box::new(|_| {}));
-                reply(Ok(Value::Null));
+                self.host_call(call, "host.offscreen.close", json!({}), reply, |_, _| Ok(Value::Null));
             }
             "hasDocument" => reply(Ok(json!(self.platform.borrow().offscreen.contains_key(&call.extension_id)))),
             _ => reply(Err(ApiError::new(ErrorKind::Unhandled, format!("offscreen.{op}")))),
@@ -2621,6 +2678,10 @@ mod tests {
         calls: RefCell<Vec<(String, Value)>>,
         events: RefCell<Vec<(String, String, Vec<Value>)>>,
         now: RefCell<i64>,
+        /// What the browser refuses with.
+        refusal: RefCell<Option<&'static str>>,
+        /// Keeps the browser's answers here instead of giving them.
+        held: RefCell<Option<Vec<Reply>>>,
     }
 
     impl ExtensionHost for FakeHost {
@@ -2640,7 +2701,11 @@ mod tests {
         fn deliver_to_context(&self, _: u64, _: Value) {}
         fn call_browser(&self, call: &ApiCall, reply: Reply) {
             self.calls.borrow_mut().push((call.function.clone(), call.args.first().cloned().unwrap_or(Value::Null)));
-            reply(Ok(Value::Null));
+            if let Some(held) = self.held.borrow_mut().as_mut() {
+                return held.push(reply);
+            }
+            let refusal = *self.refusal.borrow();
+            reply(refusal.map_or(Ok(Value::Null), |message| Err(ApiError::runtime(message))));
         }
         fn request_permissions(&self, _: &str, _: &PermissionRequest, reply: Box<dyn FnOnce(bool)>) {
             reply(true);
@@ -2653,7 +2718,10 @@ mod tests {
         let host = Rc::new(FakeHost::default());
         let d = Dispatcher::new(host.clone(), Registry::builtin());
         let m = crate::manifest::parse_manifest(manifest_json).manifest.unwrap();
-        d.install(ID, m, InstallOptions { base_url: format!("chrome-extension://{ID}/"), locales: vec![], files: Files::new() });
+        let mut files = Files::new();
+        files.insert("off.html", b"<p>off</p>".to_vec());
+        files.insert("icon.png", b"png".to_vec());
+        d.install(ID, m, InstallOptions { base_url: format!("chrome-extension://{ID}/"), locales: vec![], files });
         (d, host)
     }
 
@@ -2723,6 +2791,114 @@ mod tests {
         call(&d, "management.uninstall", vec![json!(other)]).unwrap();
         assert!(!d.is_installed(other));
         assert!(host.events.borrow().iter().any(|(_, e, _)| e == "management.onUninstalled"));
+    }
+
+    fn events_named(host: &FakeHost, name: &str) -> Vec<Vec<Value>> {
+        host.events.borrow().iter().filter(|(_, event, _)| event == name).map(|(_, _, args)| args.clone()).collect()
+    }
+
+    #[test]
+    fn notifications_report_what_the_browser_did() {
+        let (d, host) = setup(r#"{"manifest_version":3,"name":"N","version":"1","permissions":["notifications"]}"#);
+        let options = json!({"type": "basic", "title": "Hi", "message": "Body", "iconUrl": "icon.png"});
+        *host.refusal.borrow_mut() = Some("no notifications here");
+        assert_eq!(call(&d, "notifications.create", vec![json!("n"), options.clone()]).unwrap_err().message, "no notifications here");
+        assert_eq!(call(&d, "notifications.getAll", vec![]).unwrap(), json!({}));
+
+        *host.refusal.borrow_mut() = None;
+        assert_eq!(call(&d, "notifications.create", vec![json!("n"), options]).unwrap(), "n");
+        let shown = host.calls.borrow().last().unwrap().1.clone();
+        assert_eq!(shown["iconUrl"], format!("chrome-extension://{ID}/icon.png"));
+        assert_eq!(shown["icon"], json!({"kind": "encoded", "mime": "image/png", "data": "cG5n"}));
+
+        // Refused changes leave it as it was.
+        *host.refusal.borrow_mut() = Some("no");
+        assert!(call(&d, "notifications.update", vec![json!("n"), json!({"message": "Other"})]).is_err());
+        assert!(call(&d, "notifications.clear", vec![json!("n")]).is_err());
+        assert_eq!(call(&d, "notifications.getAll", vec![]).unwrap(), json!({"n": true}));
+        *host.refusal.borrow_mut() = None;
+        call(&d, "notifications.update", vec![json!("n"), json!({"title": "Bye"})]).unwrap();
+        let shown = host.calls.borrow().last().unwrap().1.clone();
+        assert_eq!((&shown["title"], &shown["message"]), (&json!("Bye"), &json!("Body")));
+
+        // The browser reports the closing the extension asked for as well: onClosed fires once.
+        assert_eq!(call(&d, "notifications.clear", vec![json!("n")]).unwrap(), true);
+        d.host_event("notificationEvent", &json!({"extensionId": ID, "notificationId": "n", "event": "closed"}));
+        assert_eq!(events_named(&host, "notifications.onClosed"), vec![vec![json!("n"), json!(false)]]);
+        assert_eq!(call(&d, "notifications.clear", vec![json!("n")]).unwrap(), false);
+    }
+
+    #[test]
+    fn idle_changes_are_told_once_and_an_active_start_is_none() {
+        let (d, host) = setup(r#"{"manifest_version":3,"name":"I","version":"1","permissions":["idle"]}"#);
+        let report = |seconds: u64, locked: bool| {
+            d.host_event("idleState", &json!({"idleSeconds": seconds, "locked": locked}));
+            std::mem::take(&mut *host.events.borrow_mut()).into_iter().map(|(_, _, args)| args[0].clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(d.idle_interval(ID), Some(60));
+        assert_eq!(report(0, false), Vec::<Value>::new());
+        assert_eq!(report(15, false), Vec::<Value>::new());
+        // Time goes on between two reports.
+        *host.now.borrow_mut() += 20_000;
+        assert_eq!(call(&d, "idle.queryState", vec![json!(30)]).unwrap(), "idle");
+        assert_eq!(call(&d, "idle.queryState", vec![json!(60)]).unwrap(), "active");
+        assert_eq!(report(60, false), [json!("idle")]);
+        assert_eq!(report(61, false), Vec::<Value>::new());
+        assert_eq!(report(61, true), [json!("locked")]);
+        assert_eq!(report(0, false), [json!("active")]);
+        call(&d, "idle.setDetectionInterval", vec![json!(15)]).unwrap();
+        assert_eq!(d.idle_interval(ID), Some(15));
+        assert_eq!(events_named(&host, "__idle.changed").len(), 1);
+    }
+
+    #[test]
+    fn an_offscreen_page_is_there_only_when_the_browser_made_it() {
+        let (d, host) = setup(r#"{"manifest_version":3,"name":"O","version":"1","permissions":["offscreen"]}"#);
+        let page = |url: &str| vec![json!({"url": url, "reasons": ["DOM_PARSER"], "justification": "parse"})];
+        let has = |d: &Dispatcher| call(d, "offscreen.hasDocument", vec![]).unwrap() == json!(true);
+        assert_eq!(call(&d, "offscreen.createDocument", page("missing.html")).unwrap_err().message, "Page failed to load.");
+        *host.refusal.borrow_mut() = Some("no view");
+        assert_eq!(call(&d, "offscreen.createDocument", page("off.html")).unwrap_err().message, "no view");
+        assert!(!has(&d));
+        *host.refusal.borrow_mut() = None;
+
+        // Nothing is answered before the page has loaded, and only one may load.
+        *host.held.borrow_mut() = Some(vec![]);
+        let answer = Rc::new(RefCell::new(None));
+        let sink = answer.clone();
+        d.dispatch(
+            ApiCall {
+                extension_id: ID.into(),
+                function: "offscreen.createDocument".into(),
+                args: page("/off.html?x=1#y"),
+                caller: Caller::background(),
+            },
+            Box::new(move |r| *sink.borrow_mut() = Some(r)),
+        );
+        assert!(answer.borrow().is_none());
+        assert_eq!(host.calls.borrow().last().unwrap().1["url"], format!("chrome-extension://{ID}/off.html?x=1#y"));
+        assert!(call(&d, "offscreen.createDocument", page("off.html")).is_err());
+        let held = host.held.borrow_mut().take().unwrap();
+        held.into_iter().for_each(|reply| reply(Ok(Value::Null)));
+        assert!(answer.borrow().as_ref().unwrap().is_ok());
+
+        // The page's own context is the offscreen document, not a popup beside it.
+        d.context_created(crate::bus::ContextInfo {
+            id: 7,
+            extension_id: ID.into(),
+            kind: ContextKind::ExtensionPage,
+            tab_id: None,
+            frame_id: None,
+            url: Some(format!("chrome-extension://{ID}/off.html?x=1#y")),
+        })
+        .unwrap();
+        let contexts = call(&d, "runtime.getContexts", vec![json!({})]).unwrap();
+        assert_eq!(contexts.as_array().unwrap().len(), 1);
+        assert_eq!(contexts[0]["contextType"], "OFFSCREEN_DOCUMENT");
+
+        d.host_event("offscreenClosed", &json!({"extensionId": ID}));
+        assert!(!has(&d));
+        assert!(call(&d, "offscreen.closeDocument", vec![]).is_err());
     }
 
     #[test]

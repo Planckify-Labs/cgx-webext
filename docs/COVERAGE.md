@@ -11,8 +11,8 @@ How much of the Chrome and Firefox extension API surface is covered. Numbers cou
 
 | Browser | Members | core | +host | Ladybird today | planned |
 |---|---:|---:|---:|---:|---:|
-| Chrome | 399 | 93.7% | 94.2% | 86.5% | 23 |
-| Firefox | 418 | 94.5% | 95.0% | 89.5% | 21 |
+| Chrome | 399 | 93.7% | 94.2% | 85.2% | 23 |
+| Firefox | 418 | 94.5% | 95.0% | 88.3% | 21 |
 
 ## By namespace
 
@@ -94,11 +94,16 @@ The core provides these, but Ladybird does not have the browser-side part yet, s
 - `tts.pause`: Needs speech output in Ladybird (host.tts.pause).
 - `tts.resume`: Needs speech output in Ladybird (host.tts.resume).
 - `tts.getVoices`: Needs the system's voices from Ladybird (host.tts.getVoices).
-- `notifications.create`: Accepted, but Ladybird does not show the notification yet (host.notifications.show).
-- `notifications.update`: Accepted, but Ladybird does not show the notification yet (host.notifications.show).
-- `notifications.clear`: Ladybird does not show notifications yet, so there is nothing to clear (host.notifications.clear).
-- `offscreen.createDocument`: Accepted, but Ladybird does not create the offscreen document yet (host.offscreen.create).
-- `offscreen.closeDocument`: Needs offscreen documents in Ladybird (host.offscreen.close).
+- `notifications.create`: Fails until the browser shows notifications (host.notifications.show). Zendia does.
+- `notifications.update`: Fails until the browser shows notifications (host.notifications.show). Zendia does.
+- `notifications.clear`: Nothing to clear until the browser shows notifications (host.notifications.clear). Zendia does.
+- `offscreen.createDocument`: Fails until the browser opens the document (host.offscreen.create). Zendia does.
+- `offscreen.closeDocument`: Nothing to close until the browser opens the document (host.offscreen.close). Zendia does.
+- `bookmarks.create`: Fails until the browser changes its own bookmarks (host.bookmarks.create). Zendia does.
+- `bookmarks.update`: Fails until the browser changes its own bookmarks (host.bookmarks.update). Zendia does.
+- `bookmarks.move`: Fails until the browser changes its own bookmarks (host.bookmarks.move). Zendia does.
+- `bookmarks.remove`: Fails until the browser changes its own bookmarks (host.bookmarks.remove). Zendia does.
+- `bookmarks.removeTree`: Fails until the browser changes its own bookmarks (host.bookmarks.remove). Zendia does.
 - `identity.getAuthToken`: Ladybird has no account sign-in for extensions (host.identity.getAuthToken).
 - `identity.getProfileUserInfo`: Ladybird has no signed-in browser profile (host.identity.getProfileUserInfo).
 - `identity.launchWebAuthFlow`: The sign-in window for extensions is not wired to Ladybird yet (host.identity.launchWebAuthFlow).
