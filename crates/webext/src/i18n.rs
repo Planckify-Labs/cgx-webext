@@ -39,6 +39,12 @@ impl I18n {
         self.locales.contains_key(&normalize_locale(locale))
     }
 
+    /// Whether `locale` can ever be consulted by [`Self::get_message`] for the active `(ui_locale, default_locale)`.
+    pub fn wants_locale(&self, locale: &str) -> bool {
+        let norm = normalize_locale(locale);
+        self.fallback_chain().iter().any(|candidate| candidate.eq_ignore_ascii_case(&norm))
+    }
+
     /// Adds the contents of one `_locales/<locale>/messages.json`.
     pub fn add_locale(&mut self, locale: &str, messages_json: &str) -> Result<usize, String> {
         let text = crate::manifest::strip_json_comments(messages_json);

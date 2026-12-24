@@ -10,7 +10,7 @@ license = "BSD-2-Clause"
 repository = "https://github.com/Planckify-Labs/cgx-webext"
 
 [workspace.dependencies]
-serde_json = { version = "1", features = ["preserve_order"] }
+serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 sha2 = "0.10"
 base64 = "0.22"
 miniz_oxide = "0.8"

@@ -379,11 +379,11 @@ impl Dispatcher {
                         .js
                         .iter()
                         .filter_map(|path| {
-                            let source = ext.files.get(path)?;
-                            Some(serde_json::json!({ "url": format!("{}{}", ext.base_url, path.trim_start_matches('/')), "source": String::from_utf8_lossy(source) }))
+                            let source = ext.files.read_bytes(path)?;
+                            Some(serde_json::json!({ "url": format!("{}{}", ext.base_url, path.trim_start_matches('/')), "source": String::from_utf8_lossy(&source) }))
                         })
                         .collect();
-                    let css: Vec<serde_json::Value> = script.css.iter().filter_map(|path| Some(serde_json::Value::String(String::from_utf8_lossy(ext.files.get(path)?).into_owned()))).collect();
+                    let css: Vec<serde_json::Value> = script.css.iter().filter_map(|path| Some(serde_json::Value::String(String::from_utf8_lossy(&ext.files.read_bytes(path)?).into_owned()))).collect();
                     bundles.push(serde_json::json!({
                         "extensionId": ext.id,
                         "runAt": match script.run_at { RunAt::DocumentStart => "document_start", RunAt::DocumentEnd => "document_end", RunAt::DocumentIdle => "document_idle" },
@@ -520,7 +520,7 @@ fn serve_from(ext: &Extension, base: &str, path: &str, initiator: Option<&str>) 
 
     let path = if path.is_empty() { "index.html" } else { path };
     // The generated page that runs background scripts, unless the extension has a file of that name.
-    if path == BACKGROUND_PAGE && ext.files.get(path).is_none() {
+    if path == BACKGROUND_PAGE && !ext.files.contains(path) {
         if !same {
             return Served::error(403, &ext.id, "forbidden");
         }
@@ -535,13 +535,13 @@ fn serve_from(ext: &Extension, base: &str, path: &str, initiator: Option<&str>) 
     if !is_web_accessible(&ext.manifest, path, &who) {
         return Served::error(403, &ext.id, "This resource is not web accessible");
     }
-    let Some(data) = ext.files.get(path) else { return Served::error(404, &ext.id, "not found") };
+    let Some(data) = ext.files.read_bytes(path) else { return Served::error(404, &ext.id, "not found") };
     let mime = mime_for_path(path);
     let is_html = mime.starts_with("text/html");
     // Web-accessible HTML documents (e.g. uBlock Origin's `epicker-ui.html` iframe) run in the extension's own origin
     // once framed by a web page, so they need the shim/boot scripts too (just as Chrome/Firefox expose `chrome.*` /
     // `browser.*` to web-accessible extension frames).
-    let body = if is_html { inject_boot_scripts(&String::from_utf8_lossy(data)).into_bytes() } else { data.to_vec() };
+    let body = if is_html { inject_boot_scripts(&String::from_utf8_lossy(&data)).into_bytes() } else { data.into_owned() };
     Served {
         status: 200,
         mime: mime.into(),

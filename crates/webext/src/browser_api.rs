@@ -553,6 +553,7 @@ impl Dispatcher {
             if let Change::TabRemoved { tab_id, .. } = c {
                 self.network_tab_removed(*tab_id);
                 self.platform.borrow_mut().forget_tab(*tab_id);
+                self.data.borrow_mut().sessions.forget_tab(*tab_id);
             }
         }
         self.record_sessions_from_browser_diff(&old, &new);
@@ -817,7 +818,7 @@ impl Dispatcher {
                         return Err(ApiError::invalid("popup must be a string"));
                     }
                     if let Some(path) = p.as_deref().filter(|p| !p.is_empty())
-                        && e.files.get(path).is_none()
+                        && !e.files.contains(path)
                     {
                         return Err(ApiError::runtime(format!("Could not find popup '{path}'")));
                     }
@@ -829,7 +830,7 @@ impl Dispatcher {
                     let icon = ui::parse_icon(details, &e.base_url, caller.as_deref()).map_err(ApiError::invalid)?;
                     let Some(icon) = icon else { return Err(ApiError::invalid("Either path or imageData property must be specified.")) };
                     if let Icon::Paths(paths) = &icon
-                        && let Some((_, missing)) = paths.iter().find(|(_, p)| e.files.get(p).is_none())
+                        && let Some((_, missing)) = paths.iter().find(|(_, p)| !e.files.contains(p))
                     {
                         return Err(ApiError::runtime(format!("Failed to set icon '{missing}': Failed to fetch")));
                     }
@@ -1139,7 +1140,7 @@ impl Dispatcher {
                     }
                     let parsed = RegisteredScript::parse(s, &e.base_url, existing.map(|i| &next[i])).map_err(ApiError::runtime)?;
                     for f in parsed.script.js.iter().chain(&parsed.script.css) {
-                        if e.files.get(f).is_none() {
+                        if !e.files.contains(f) {
                             return Err(ApiError::runtime(format!("Could not load file: '{f}'.")));
                         }
                     }
@@ -1365,10 +1366,7 @@ impl Dispatcher {
                 .iter()
                 .map(|f| {
                     let path = ui::normalize_extension_path(f, &e.base_url);
-                    e.files
-                        .get(&path)
-                        .map(|b| String::from_utf8_lossy(b).into_owned())
-                        .ok_or_else(|| ApiError::runtime(format!("Could not load file: '{path}'.")))
+                    e.files.text(&path).ok_or_else(|| ApiError::runtime(format!("Could not load file: '{path}'.")))
                 })
                 .collect()
         })
@@ -2085,7 +2083,7 @@ impl Dispatcher {
                 for (n, entry) in options.get(key).and_then(Value::as_array).into_iter().flatten().enumerate() {
                     let path = if let Some(file) = entry.get("file").and_then(Value::as_str) {
                         let path = ui::normalize_extension_path(file, &e.base_url);
-                        if e.files.get(&path).is_none() {
+                        if !e.files.contains(&path) {
                             return Err(ApiError::runtime(format!("Unable to load script: {file}")));
                         }
                         path

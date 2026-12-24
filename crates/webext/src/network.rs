@@ -132,7 +132,11 @@ struct Pending {
     answers: Vec<(u64, Value)>,
     header_rules: Vec<OwnedHeaderRule>,
     reply: Reply,
+    created_at: std::time::Instant,
 }
+
+const MAX_TRACKED_SECURITY_INFO: usize = 512;
+const STALE_PENDING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 #[derive(Debug, Clone)]
 struct OwnedHeaderRule {
@@ -159,6 +163,7 @@ pub struct NetworkState {
     frame_parent: HashMap<(i64, i64), i64>,
     /// `securityInfo` of requests in flight, for Firefox's `webRequest.getSecurityInfo`.
     security: HashMap<String, Value>,
+    security_order: std::collections::VecDeque<String>,
     /// Frames per tab, from navigation events.
     frames: HashMap<i64, HashMap<i64, NavFrame>>,
     /// The page each tab shows, as its requests tell it (see [`NetworkState::page_of`]).
@@ -297,10 +302,19 @@ impl Dispatcher {
             match stage {
                 Stage::HeadersReceived => {
                     if let Some(info) = details.get("securityInfo").filter(|v| v.is_object()) {
-                        net.security.insert(id.to_string(), info.clone());
+                        if net.security.insert(id.to_string(), info.clone()).is_none() {
+                            net.security_order.push_back(id.to_string());
+                        }
+                        while net.security.len() > MAX_TRACKED_SECURITY_INFO {
+                            if let Some(oldest) = net.security_order.pop_front() {
+                                net.security.remove(&oldest);
+                            } else {
+                                break;
+                            }
+                        }
                     }
                 }
-                Stage::Completed | Stage::ErrorOccurred => {
+                Stage::BeforeRedirect | Stage::Completed | Stage::ErrorOccurred => {
                     net.security.remove(id);
                 }
                 _ => {}
@@ -377,14 +391,37 @@ impl Dispatcher {
                 }),
             ));
         }
-        let pending = Pending { stage, details: details.clone(), waiting, answers: vec![], header_rules, reply };
+        let pending = Pending {
+            stage,
+            details: details.clone(),
+            waiting,
+            answers: vec![],
+            header_rules,
+            reply,
+            created_at: std::time::Instant::now(),
+        };
         if pending.waiting.is_empty() {
             for (context, envelope) in deliveries {
                 self.host.deliver_to_context(context, envelope);
             }
             return self.finish_stage(pending);
         }
-        self.network.borrow_mut().pending.insert(pending_id, pending);
+        let expired: Vec<Pending> = {
+            let mut net = self.network.borrow_mut();
+            let now = pending.created_at;
+            let stale_ids: Vec<u64> = net
+                .pending
+                .iter()
+                .filter(|(_, p)| now.saturating_duration_since(p.created_at) >= STALE_PENDING_TIMEOUT)
+                .map(|(&id, _)| id)
+                .collect();
+            let expired = stale_ids.into_iter().filter_map(|id| net.pending.remove(&id)).collect();
+            net.pending.insert(pending_id, pending);
+            expired
+        };
+        for p in expired {
+            self.finish_stage(p);
+        }
         for (context, envelope) in deliveries {
             self.host.deliver_to_context(context, envelope);
         }

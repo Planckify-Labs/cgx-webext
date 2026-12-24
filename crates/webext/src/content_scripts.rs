@@ -51,13 +51,22 @@ fn script_applies(script: &ContentScript, target: &Target<'_>) -> bool {
         return false;
     };
 
-    let Ok(includes) = MatchPatternSet::from_patterns(script.matches.iter().map(String::as_str), MatchDialect::Chrome) else {
+    let (includes, excludes) = script.compiled_patterns.get_or_init(|| {
+        let includes = MatchPatternSet::from_patterns(script.matches.iter().map(String::as_str), MatchDialect::Chrome).ok();
+        let excludes = if script.exclude_matches.is_empty() {
+            None
+        } else {
+            MatchPatternSet::from_patterns(script.exclude_matches.iter().map(String::as_str), MatchDialect::Chrome).ok()
+        };
+        (includes, excludes)
+    });
+    let Some(includes) = includes else {
         return false;
     };
     if !includes.matches(url) {
         return false;
     }
-    if let Ok(excludes) = MatchPatternSet::from_patterns(script.exclude_matches.iter().map(String::as_str), MatchDialect::Chrome)
+    if let Some(excludes) = excludes
         && excludes.matches(url)
     {
         return false;

@@ -243,6 +243,9 @@ impl Dispatcher {
         };
         let mut i18n = I18n::new(id, &manifest.default_locale, &self.host.ui_locale());
         for (locale, text) in &options.locales {
+            if !i18n.wants_locale(locale) {
+                continue;
+            }
             // A broken locale file must not prevent installation; the message simply falls back.
             let _ = i18n.add_locale(locale, text);
         }
@@ -502,7 +505,7 @@ impl Dispatcher {
             return Err(ApiError::invalid("path must stay inside the extension"));
         }
         let text = self
-            .with_extension(&ctx.extension_id, |e| e.files.get(path).map(|bytes| String::from_utf8_lossy(bytes).into_owned()))
+            .with_extension(&ctx.extension_id, |e| e.files.read_bytes(path).map(|bytes| String::from_utf8_lossy(&bytes).into_owned()))
             .flatten()
             .ok_or_else(|| ApiError::runtime(format!("importScripts: the extension has no file '{path}'")))?;
         Ok(Value::String(text))

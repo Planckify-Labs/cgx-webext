@@ -1,7 +1,8 @@
 //! `manifest.json` parsing, normalisation across Manifest V2/V3 and Chrome/Firefox dialects, and validation.
 
-use crate::match_pattern::{MatchDialect, MatchPattern};
+use crate::match_pattern::{MatchDialect, MatchPattern, MatchPatternSet};
 use serde_json::Value;
+use std::cell::OnceCell;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dialect {
@@ -62,7 +63,7 @@ pub struct Diagnostic {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IconSet(pub Vec<(u32, String)>);
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub struct ContentScript {
     pub matches: Vec<String>,
     pub exclude_matches: Vec<String>,
@@ -75,7 +76,26 @@ pub struct ContentScript {
     pub match_about_blank: bool,
     pub match_origin_as_fallback: bool,
     pub world: ScriptWorld,
+    pub(crate) compiled_patterns: OnceCell<(Option<MatchPatternSet>, Option<MatchPatternSet>)>,
 }
+
+impl PartialEq for ContentScript {
+    fn eq(&self, other: &Self) -> bool {
+        self.matches == other.matches
+            && self.exclude_matches == other.exclude_matches
+            && self.include_globs == other.include_globs
+            && self.exclude_globs == other.exclude_globs
+            && self.js == other.js
+            && self.css == other.css
+            && self.run_at == other.run_at
+            && self.all_frames == other.all_frames
+            && self.match_about_blank == other.match_about_blank
+            && self.match_origin_as_fallback == other.match_origin_as_fallback
+            && self.world == other.world
+    }
+}
+
+impl Eq for ContentScript {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Action {

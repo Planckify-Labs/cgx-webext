@@ -181,6 +181,51 @@ impl ZipArchive {
         let entry = self.find(name).ok_or(ZipError::NotFound)?;
         self.read_entry(entry, DEFAULT_MAX_ENTRY_SIZE)
     }
+
+    /// Reads, decompresses, and CRC-checks a single entry directly from an on-disk `.xpi`/`.crx`/`.zip` package
+    /// without keeping the archive bytes resident in RAM.
+    pub fn read_entry_from_file(
+        path: &std::path::Path,
+        archive_offset: u64,
+        entry: &ZipEntry,
+        max_size: usize,
+    ) -> Result<Vec<u8>, ZipError> {
+        use std::io::{Read, Seek, SeekFrom};
+        if entry.flags & 1 != 0 {
+            return Err(ZipError::Encrypted);
+        }
+        if entry.uncompressed_size as usize > max_size {
+            return Err(ZipError::TooLarge);
+        }
+        let mut file = std::fs::File::open(path).map_err(|_| ZipError::NotFound)?;
+        let lho = archive_offset.checked_add(u64::from(entry.local_header_offset)).ok_or(ZipError::Corrupt("local header"))?;
+        file.seek(SeekFrom::Start(lho)).map_err(|_| ZipError::Corrupt("local header"))?;
+        let mut header = [0u8; 30];
+        file.read_exact(&mut header).map_err(|_| ZipError::Corrupt("local header"))?;
+        if rd32(&header, 0) != Some(0x0403_4b50) {
+            return Err(ZipError::Corrupt("local header"));
+        }
+        let name_len = rd16(&header, 26).ok_or(ZipError::Corrupt("local header"))? as u64;
+        let extra_len = rd16(&header, 28).ok_or(ZipError::Corrupt("local header"))? as u64;
+        let start = lho.checked_add(30 + name_len + extra_len).ok_or(ZipError::Corrupt("entry data out of bounds"))?;
+        file.seek(SeekFrom::Start(start)).map_err(|_| ZipError::Corrupt("entry data out of bounds"))?;
+        let mut payload = vec![0u8; entry.compressed_size as usize];
+        file.read_exact(&mut payload).map_err(|_| ZipError::Corrupt("entry data out of bounds"))?;
+
+        let out = match entry.method {
+            0 => payload,
+            8 => miniz_oxide::inflate::decompress_to_vec_with_limit(&payload, entry.uncompressed_size as usize)
+                .map_err(|_| ZipError::Corrupt("deflate stream"))?,
+            m => return Err(ZipError::UnsupportedMethod(m)),
+        };
+        if out.len() != entry.uncompressed_size as usize {
+            return Err(ZipError::Corrupt("size mismatch"));
+        }
+        if crc32fast::hash(&out) != entry.crc32 {
+            return Err(ZipError::BadChecksum);
+        }
+        Ok(out)
+    }
 }
 
 #[cfg(test)]

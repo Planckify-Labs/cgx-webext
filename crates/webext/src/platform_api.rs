@@ -117,6 +117,11 @@ impl PlatformState {
 
     pub fn forget_tab(&mut self, tab_id: i64) {
         self.tab_groups.tab_groups.remove(&tab_id);
+        self.zoom_settings.remove(&tab_id);
+        self.hidden_tabs.remove(&tab_id);
+        self.tab_successors.remove(&tab_id);
+        self.tab_successors.retain(|_, successor| *successor != tab_id);
+        self.target_elements.remove(&tab_id);
         for sp in self.side_panels.values_mut() {
             sp.per_tab.remove(&tab_id);
         }
@@ -980,7 +985,7 @@ impl Dispatcher {
                     return Ok((path.to_string(), None));
                 }
                 let file = ui::normalize_extension_path(path, &e.base_url);
-                let icon = e.files.get(&file).map(|bytes| encoded(crate::serve::mime_for_path(&file), base64_encode(bytes)));
+                let icon = e.files.read_bytes(&file).map(|bytes| encoded(crate::serve::mime_for_path(&file), base64_encode(&bytes)));
                 Ok((format!("{}{file}", e.base_url), icon))
             })
             .unwrap_or_default()

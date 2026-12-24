@@ -515,7 +515,7 @@ pub unsafe extern "C" fn webext_read_file(h: *mut WebExtHandle, id: WebExtStr, p
         return false;
     }
     guard(false, || {
-        match handle.dispatcher.with_extension(id, |e| e.files.get(path).map(<[u8]>::to_vec)).flatten() {
+        match handle.dispatcher.with_extension(id, |e| e.files.read_bytes(path).map(|b| b.into_owned())).flatten() {
             Some(bytes) => {
                 // SAFETY: `out` is writable per the contract.
                 unsafe { out.write(WebExtString::from_bytes(bytes)) };
