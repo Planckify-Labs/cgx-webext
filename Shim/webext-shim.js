@@ -515,6 +515,7 @@
       if (full === 'contextMenus.create') return menuCreate(full);
       if (full === 'contentScripts.register') return contentScriptsRegister;
       if (full === 'runtime.connect') return (...args) => connect('runtime', args);
+      if (full === 'runtime.connectNative') return connectNative;
       if (full === 'tabs.connect') return (...args) => connect('tabs', args);
       if (LOCAL[full]) return LOCAL[full](ctx);
       if (syncFunctions.has(full)) {
@@ -590,12 +591,25 @@
       if (!entry || entry.disconnected) return;
       entry.disconnected = true;
       ctx.ports.delete(portId);
+      if (errorMessage) entry.port.error = { message: errorMessage };
       ctx.lastError = errorMessage ? { message: errorMessage } : undefined;
       try {
         for (const listener of [...entry.onDisconnect.listeners]) safely(listener, [entry.port]);
       } finally {
         ctx.lastError = undefined;
       }
+    }
+
+    /** runtime.connectNative(application). Returns a Port that disconnects when no native host answers. */
+    function connectNative(application) {
+      if (ctx.init.contextId == null) throw new Error('Ports are not available: this context was not registered with the host');
+      if (typeof application !== 'string') throw new TypeError('application must be a string');
+      const portId = `${ctx.init.contextId}.${++ctx.portSeq}`;
+      const port = makePort(portId, application, undefined);
+      bridge
+        .call('runtime.connectNative', [application, portId])
+        .catch((error) => disconnectPort(portId, error && error.message ? error.message : String(error)));
+      return port;
     }
 
     /** runtime.connect([extensionId], [connectInfo]) and tabs.connect(tabId, [connectInfo]). Returns a Port at once. */

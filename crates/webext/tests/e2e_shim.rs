@@ -392,3 +392,21 @@ fn many_concurrent_messages_are_each_answered_correctly() {
     assert_eq!(answers, json!((0..50).map(|i| i * 2).collect::<Vec<_>>()));
     w.assert_no_logs();
 }
+
+#[test]
+fn runtime_connect_native_returns_port_and_disconnects_cleanly() {
+    let mut w = world!(
+        r#"{"manifest_version":3,"name":"NativeTest","version":"1","background":{"service_worker":"bg.js"},"permissions":["nativeMessaging"]}"#
+    );
+    w.context(BG, ContextKind::Background, None, None);
+    w.ok(
+        BG,
+        "g.events = []; g.port = chrome.runtime.connectNative('com.example.App'); g.port.onDisconnect.addListener(p => g.events.push([p === g.port, p.name, p.error && p.error.message, chrome.runtime.lastError && chrome.runtime.lastError.message]));",
+    );
+    w.settle();
+    assert_eq!(
+        w.ok(BG, "return [g.port.name, g.events, chrome.runtime.lastError === undefined];"),
+        json!(["com.example.App", [[true, "com.example.App", "not available in this test", "not available in this test"]], true])
+    );
+    w.assert_no_logs();
+}

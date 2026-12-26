@@ -11,8 +11,8 @@ How much of the Chrome and Firefox extension API surface is covered. Numbers cou
 
 | Browser | Members | core | +host | Ladybird today | planned |
 |---|---:|---:|---:|---:|---:|
-| Chrome | 399 | 93.5% | 94.0% | 86.5% | 24 |
-| Firefox | 418 | 94.3% | 94.7% | 89.5% | 22 |
+| Chrome | 399 | 93.7% | 94.2% | 85.2% | 23 |
+| Firefox | 418 | 94.5% | 95.0% | 88.3% | 21 |
 
 ## By namespace
 
@@ -60,7 +60,7 @@ Each cell is `core/+host/total` members available in that browser.
 | `privacy` | 3/3/3 | 3/3/3 | 0 |
 | `proxy` | – | 0/0/3 | – |
 | `publicSuffix` | 3/3/3 | 3/3/3 | 0 |
-| `runtime` | 26/27/30 | 26/27/31 | 3 |
+| `runtime` | 27/28/30 | 27/28/31 | 2 |
 | `scripting` | 7/7/7 | 7/7/7 | 0 |
 | `search` | 1/1/1 | 3/3/3 | 0 |
 | `sessions` | 4/4/4 | 12/12/12 | 0 |
@@ -94,11 +94,16 @@ The core provides these, but Ladybird does not have the browser-side part yet, s
 - `tts.pause`: Needs speech output in Ladybird (host.tts.pause).
 - `tts.resume`: Needs speech output in Ladybird (host.tts.resume).
 - `tts.getVoices`: Needs the system's voices from Ladybird (host.tts.getVoices).
-- `notifications.create`: Accepted, but Ladybird does not show the notification yet (host.notifications.show).
-- `notifications.update`: Accepted, but Ladybird does not show the notification yet (host.notifications.show).
-- `notifications.clear`: Ladybird does not show notifications yet, so there is nothing to clear (host.notifications.clear).
-- `offscreen.createDocument`: Accepted, but Ladybird does not create the offscreen document yet (host.offscreen.create).
-- `offscreen.closeDocument`: Needs offscreen documents in Ladybird (host.offscreen.close).
+- `notifications.create`: Fails until the browser shows notifications (host.notifications.show). Zendia does.
+- `notifications.update`: Fails until the browser shows notifications (host.notifications.show). Zendia does.
+- `notifications.clear`: Nothing to clear until the browser shows notifications (host.notifications.clear). Zendia does.
+- `offscreen.createDocument`: Fails until the browser opens the document (host.offscreen.create). Zendia does.
+- `offscreen.closeDocument`: Nothing to close until the browser opens the document (host.offscreen.close). Zendia does.
+- `bookmarks.create`: Fails until the browser changes its own bookmarks (host.bookmarks.create). Zendia does.
+- `bookmarks.update`: Fails until the browser changes its own bookmarks (host.bookmarks.update). Zendia does.
+- `bookmarks.move`: Fails until the browser changes its own bookmarks (host.bookmarks.move). Zendia does.
+- `bookmarks.remove`: Fails until the browser changes its own bookmarks (host.bookmarks.remove). Zendia does.
+- `bookmarks.removeTree`: Fails until the browser changes its own bookmarks (host.bookmarks.remove). Zendia does.
 - `identity.getAuthToken`: Ladybird has no account sign-in for extensions (host.identity.getAuthToken).
 - `identity.getProfileUserInfo`: Ladybird has no signed-in browser profile (host.identity.getProfileUserInfo).
 - `identity.launchWebAuthFlow`: The sign-in window for extensions is not wired to Ladybird yet (host.identity.launchWebAuthFlow).
@@ -110,6 +115,7 @@ The core provides these, but Ladybird does not have the browser-side part yet, s
 - `system.memory.getInfo`: Ladybird does not report system memory yet (host.system.memory).
 - `system.storage.getInfo`: Ladybird does not report storage devices yet (host.system.storage).
 - `system.display.getInfo`: Ladybird does not report displays yet (host.system.display).
+- `runtime.connectNative`: Ladybird has no native messaging hosts yet (host.runtime.connectNative).
 - `runtime.sendNativeMessage`: Ladybird has no native messaging hosts yet (host.runtime.sendNativeMessage).
 - `runtime.restart`: Restarting the browser for an extension is not wired to Ladybird yet (host.runtime.restart).
 - `commands.openShortcutSettings`: Ladybird has no shortcut settings page yet (host.commands.openShortcutSettings).

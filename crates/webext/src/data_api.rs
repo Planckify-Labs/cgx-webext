@@ -49,7 +49,12 @@ pub struct BookmarkStore {
     pub root_id: String,
     pub default_parent_id: String,
     next_id: u64,
+    /// Whether the browser has reported its bookmarks. The first report is the starting point, not a change.
+    reported: bool,
 }
+
+/// An event an extension hears, with its arguments.
+type FiredEvent = (&'static str, Vec<Value>);
 
 impl Default for BookmarkStore {
     fn default() -> Self {
@@ -82,13 +87,34 @@ impl Default for BookmarkStore {
                 },
             );
         }
-        BookmarkStore { nodes, root_id: "0".into(), default_parent_id: "2".into(), next_id: 10 }
+        BookmarkStore { nodes, root_id: "0".into(), default_parent_id: "2".into(), next_id: 10, reported: false }
     }
 }
 
 impl BookmarkStore {
     fn is_root(&self, id: &str) -> bool {
         id == self.root_id || matches!(id, "0" | "1" | "2" | "3")
+    }
+
+    /// Takes the browser's bookmarks and returns the events that describe what changed since the last report. A change an
+    /// extension made is already in the tree by then (see `bookmarks_api`), so it is not told twice.
+    pub fn take_snapshot(&mut self, v: &Value) -> Vec<FiredEvent> {
+        let old = self.clone();
+        self.load_snapshot(v);
+        if std::mem::replace(&mut self.reported, true) { bookmark_changes(&old, self) } else { vec![] }
+    }
+
+    /// The nodes under the root, each after its parent.
+    fn preorder(&self) -> Vec<&BookmarkNode> {
+        let mut out = vec![];
+        let mut stack = vec![self.root_id.as_str()];
+        while let Some(id) = stack.pop() {
+            if let Some(node) = self.nodes.get(id) {
+                out.push(node);
+                stack.extend(node.children.iter().rev().map(String::as_str));
+            }
+        }
+        out
     }
 
     /// Replaces the tree from a host snapshot (a `BookmarkTreeNode` root or array of top-level items).
@@ -100,9 +126,11 @@ impl BookmarkStore {
             let rid = root["id"].as_str().unwrap().to_string();
             fresh.root_id = rid.clone();
             fresh.insert_subtree(root, None);
-            if let Some(first_folder) = fresh.nodes.get(&rid).and_then(|r| r.children.first()).cloned() {
-                fresh.default_parent_id = first_folder;
+            let named = v.get("defaultParentId").and_then(Value::as_str).map(String::from).filter(|id| fresh.nodes.contains_key(id));
+            if let Some(parent) = named.or_else(|| fresh.nodes.get(&rid).and_then(|r| r.children.first()).cloned()) {
+                fresh.default_parent_id = parent;
             }
+            fresh.reported = self.reported;
             *self = fresh;
         } else if let Some(items) = root.get("items").and_then(Value::as_array).or_else(|| root.as_array()) {
             // Host supplied flat list under Bookmarks Bar ("1").
@@ -112,6 +140,7 @@ impl BookmarkStore {
                     bar.children.push(child_id);
                 }
             }
+            fresh.reported = self.reported;
             *self = fresh;
         }
     }
@@ -206,11 +235,15 @@ impl BookmarkStore {
         false
     }
 
-    pub fn create(&mut self, details: &Value, now: i64) -> Result<Value, String> {
+    /// What `create` would make: the parent, the index in it, and the URL (`None` for a folder).
+    fn check_create(&self, details: &Value) -> Result<(String, usize, Option<String>), String> {
         let parent_id = details.get("parentId").and_then(Value::as_str).unwrap_or(&self.default_parent_id).to_string();
         let parent = self.nodes.get(&parent_id).ok_or_else(|| format!("Bookmark parent '{parent_id}' not found."))?;
         if parent.url.is_some() {
             return Err("Can't create a bookmark inside a non-folder.".into());
+        }
+        if parent_id == self.root_id {
+            return Err("Can't modify the root bookmark folders.".into());
         }
         let max_idx = parent.children.len();
         let index = match details.get("index").and_then(Value::as_u64) {
@@ -218,7 +251,6 @@ impl BookmarkStore {
             Some(_) => return Err("Index out of bounds.".into()),
             None => max_idx,
         };
-        let title = details.get("title").and_then(Value::as_str).unwrap_or("").to_string();
         let url = match details.get("url") {
             None | Some(Value::Null) => None,
             Some(Value::String(s)) => {
@@ -229,7 +261,17 @@ impl BookmarkStore {
             }
             Some(_) => return Err("url must be a string.".into()),
         };
-        let id = details.get("id").and_then(Value::as_str).map(String::from).unwrap_or_else(|| self.fresh_id());
+        Ok((parent_id, index, url))
+    }
+
+    /// Adds a node. `placed` is what the browser says of it (`id`, `index`, `dateAdded`), as far as it does.
+    pub fn create(&mut self, details: &Value, placed: &Value, now: i64) -> Result<Value, String> {
+        let (parent_id, index, url) = self.check_create(details)?;
+        let max_idx = self.nodes.get(&parent_id).map(|p| p.children.len()).unwrap_or(0);
+        let index = placed.get("index").and_then(Value::as_u64).map(|i| (i as usize).min(max_idx)).unwrap_or(index);
+        let title = details.get("title").and_then(Value::as_str).unwrap_or("").to_string();
+        let id = placed.get("id").and_then(Value::as_str).map(String::from).unwrap_or_else(|| self.fresh_id());
+        let date_added = placed.get("dateAdded").and_then(Value::as_i64).unwrap_or(now);
         self.nodes.insert(
             id.clone(),
             BookmarkNode {
@@ -237,7 +279,7 @@ impl BookmarkStore {
                 parent_id: Some(parent_id.clone()),
                 title,
                 url: url.clone(),
-                date_added: now,
+                date_added,
                 date_group_modified: url.is_none().then_some(now),
                 children: vec![],
                 unmodifiable: None,
@@ -250,7 +292,7 @@ impl BookmarkStore {
         Ok(self.node_json(&id, false).unwrap())
     }
 
-    pub fn update(&mut self, id: &str, changes: &Value) -> Result<(Value, Value), String> {
+    fn check_update(&self, id: &str, changes: &Value) -> Result<(), String> {
         if self.is_root(id) {
             return Err("Can't modify the root bookmark folders.".into());
         }
@@ -263,44 +305,52 @@ impl BookmarkStore {
                 return Err("Invalid URL.".into());
             }
         }
+        Ok(())
+    }
+
+    pub fn update(&mut self, id: &str, changes: &Value) -> Result<(Value, Value), String> {
+        self.check_update(id, changes)?;
         let node = self.nodes.get_mut(id).unwrap();
-        let mut change_info = Map::new();
         if let Some(t) = changes.get("title").and_then(Value::as_str) {
             node.title = t.to_string();
         }
-        change_info.insert("title".into(), json!(node.title));
         if let Some(u) = changes.get("url").and_then(Value::as_str) {
             node.url = Some(u.to_string());
         }
-        if let Some(u) = &node.url {
-            change_info.insert("url".into(), json!(u));
-        }
-        Ok((self.node_json(id, false).unwrap(), Value::Object(change_info)))
+        let change_info = change_info_of(node);
+        Ok((self.node_json(id, false).unwrap(), change_info))
     }
 
-    pub fn move_node(&mut self, id: &str, dest: &Value, now: i64) -> Result<(Value, Value), String> {
+    /// Where `move_node` would put the node: the parent, and the index in it once the node has left its old place.
+    fn check_move(&self, id: &str, dest: &Value) -> Result<(String, usize), String> {
         if self.is_root(id) {
             return Err("Can't modify the root bookmark folders.".into());
         }
         let old_parent = self.nodes.get(id).and_then(|n| n.parent_id.clone()).ok_or("Can't find bookmark for id.")?;
-        let old_index = self.index_in_parent(id).unwrap_or(0);
-        let new_parent = dest.get("parentId").and_then(Value::as_str).map(String::from).unwrap_or_else(|| old_parent.clone());
+        let new_parent = dest.get("parentId").and_then(Value::as_str).map(String::from).unwrap_or(old_parent);
         let target = self.nodes.get(&new_parent).ok_or("Destination folder not found.")?;
         if target.url.is_some() {
             return Err("Can't move a bookmark into a non-folder.".into());
         }
+        if new_parent == self.root_id {
+            return Err("Can't modify the root bookmark folders.".into());
+        }
         if self.is_ancestor(id, &new_parent) {
             return Err("Can't move a folder to itself or its descendant.".into());
         }
+        let max_idx = target.children.iter().filter(|c| *c != id).count();
+        let index = dest.get("index").and_then(Value::as_u64).map(|i| (i as usize).min(max_idx)).unwrap_or(max_idx);
+        Ok((new_parent, index))
+    }
+
+    pub fn move_node(&mut self, id: &str, dest: &Value, now: i64) -> Result<(Value, Value), String> {
+        let (new_parent, new_index) = self.check_move(id, dest)?;
+        let old_parent = self.nodes.get(id).and_then(|n| n.parent_id.clone()).unwrap_or_default();
+        let old_index = self.index_in_parent(id).unwrap_or(0);
         if let Some(op) = self.nodes.get_mut(&old_parent) {
             op.children.retain(|c| c != id);
             op.date_group_modified = Some(now);
         }
-        let max_idx = self.nodes.get(&new_parent).map(|p| p.children.len()).unwrap_or(0);
-        let new_index = match dest.get("index").and_then(Value::as_u64) {
-            Some(i) => (i as usize).min(max_idx),
-            None => max_idx,
-        };
         if let Some(np) = self.nodes.get_mut(&new_parent) {
             np.children.insert(new_index, id.to_string());
             np.date_group_modified = Some(now);
@@ -317,7 +367,7 @@ impl BookmarkStore {
         Ok((self.node_json(id, false).unwrap(), move_info))
     }
 
-    pub fn remove(&mut self, id: &str, recursive: bool, now: i64) -> Result<Value, String> {
+    fn check_remove(&self, id: &str, recursive: bool) -> Result<(), String> {
         if self.is_root(id) {
             return Err("Can't modify the root bookmark folders.".into());
         }
@@ -325,7 +375,12 @@ impl BookmarkStore {
         if !recursive && !node.children.is_empty() {
             return Err("Can't remove a non-empty folder (use removeTree).".into());
         }
-        let parent_id = node.parent_id.clone().unwrap_or_default();
+        Ok(())
+    }
+
+    pub fn remove(&mut self, id: &str, recursive: bool, now: i64) -> Result<Value, String> {
+        self.check_remove(id, recursive)?;
+        let parent_id = self.nodes.get(id).and_then(|n| n.parent_id.clone()).unwrap_or_default();
         let index = self.index_in_parent(id).unwrap_or(0);
         let snapshot = self.node_json(id, true).unwrap();
         let mut stack = vec![id.to_string()];
@@ -385,6 +440,93 @@ impl BookmarkStore {
         out.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
         Ok(out)
     }
+}
+
+/// `onChanged`'s second argument.
+fn change_info_of(node: &BookmarkNode) -> Value {
+    let mut info = json!({ "title": node.title });
+    if let Some(url) = &node.url {
+        info["url"] = json!(url);
+    }
+    info
+}
+
+/// The events for a change of the browser's bookmarks from `old` to `new`: what went (a folder once, with all that was in
+/// it), what is new or came from another folder, what was renamed, and what changed its place within a folder.
+fn bookmark_changes(old: &BookmarkStore, new: &BookmarkStore) -> Vec<FiredEvent> {
+    let mut events: Vec<FiredEvent> = vec![];
+    // The folders' children as the events told so far leave them.
+    let mut told: HashMap<String, Vec<String>> = old.nodes.iter().map(|(id, n)| (id.clone(), n.children.clone())).collect();
+    fn take(told: &mut HashMap<String, Vec<String>>, parent: &str, id: &str) -> usize {
+        let Some(children) = told.get_mut(parent) else { return 0 };
+        let index = children.iter().position(|c| c == id).unwrap_or(0);
+        children.retain(|c| c != id);
+        index
+    }
+    fn put(told: &mut HashMap<String, Vec<String>>, parent: &str, id: &str, index: usize) {
+        let children = told.entry(parent.to_string()).or_default();
+        children.insert(index.min(children.len()), id.to_string());
+    }
+    // A removed folder's node without what was moved out of it.
+    fn drop_kept(node: &mut Value, new: &BookmarkStore) {
+        if let Some(children) = node.get_mut("children").and_then(Value::as_array_mut) {
+            children.retain(|c| c["id"].as_str().is_none_or(|id| !new.nodes.contains_key(id)));
+            children.iter_mut().for_each(|c| drop_kept(c, new));
+        }
+    }
+
+    for node in old.preorder() {
+        let Some(parent) = &node.parent_id else { continue };
+        if new.nodes.contains_key(&node.id) || !new.nodes.contains_key(parent) {
+            continue;
+        }
+        let index = take(&mut told, parent, &node.id);
+        let mut json = old.node_json(&node.id, true).unwrap_or(Value::Null);
+        drop_kept(&mut json, new);
+        events.push(("bookmarks.onRemoved", vec![json!(node.id), json!({ "parentId": parent, "index": index, "node": json })]));
+    }
+    for node in new.preorder() {
+        let Some(parent) = &node.parent_id else { continue };
+        let index = new.index_in_parent(&node.id).unwrap_or(0);
+        let Some(before) = old.nodes.get(&node.id) else {
+            put(&mut told, parent, &node.id, index);
+            events.push(("bookmarks.onCreated", vec![json!(node.id), new.node_json(&node.id, false).unwrap_or(Value::Null)]));
+            continue;
+        };
+        if let Some(old_parent) = before.parent_id.as_ref().filter(|p| *p != parent) {
+            let old_index = take(&mut told, old_parent, &node.id);
+            put(&mut told, parent, &node.id, index);
+            events.push((
+                "bookmarks.onMoved",
+                vec![json!(node.id), json!({ "parentId": parent, "index": index, "oldParentId": old_parent, "oldIndex": old_index })],
+            ));
+        }
+        if before.title != node.title || before.url != node.url {
+            events.push(("bookmarks.onChanged", vec![json!(node.id), change_info_of(node)]));
+        }
+    }
+    for folder in new.preorder().into_iter().filter(|n| n.url.is_none()) {
+        let Some(from) = told.get(&folder.id).filter(|from| **from != folder.children) else { continue };
+        events.push(match single_move(from, &folder.children) {
+            Some((id, old_index, index)) => (
+                "bookmarks.onMoved",
+                vec![json!(id), json!({ "parentId": folder.id, "index": index, "oldParentId": folder.id, "oldIndex": old_index })],
+            ),
+            None => ("bookmarks.onChildrenReordered", vec![json!(folder.id), json!({ "childIds": folder.children })]),
+        });
+    }
+    events
+}
+
+/// The one child whose move turns `from` into `to`, with its old and new index; `None` when it takes more than one.
+fn single_move<'a>(from: &'a [String], to: &'a [String]) -> Option<(&'a str, usize, usize)> {
+    let at = from.iter().zip(to).position(|(a, b)| a != b)?;
+    [&to[at], &from[at]].into_iter().find_map(|id| {
+        let same = from.iter().filter(|c| *c != id).eq(to.iter().filter(|c| *c != id));
+        let old_index = from.iter().position(|c| c == id)?;
+        let index = to.iter().position(|c| c == id)?;
+        same.then_some((id.as_str(), old_index, index))
+    })
 }
 
 // ---- Downloads model -----------------------------------------------------------------------------------------------
@@ -810,6 +952,9 @@ fn iso_timestamp(ms: i64) -> String {
     format!("{y:04}-{m:02}-{d:02}T{h:02}:{min:02}:{s:02}.{millis:03}Z")
 }
 
+/// The id of the cookie store of private windows, as in Chrome.
+const PRIVATE_COOKIE_STORE: &str = "1";
+
 fn cookie_url_for(cookie: &Value) -> String {
     let secure = cookie.get("secure").and_then(Value::as_bool).unwrap_or(false);
     let scheme = if secure { "https" } else { "http" };
@@ -852,7 +997,10 @@ impl Dispatcher {
     pub(crate) fn data_host_event(&self, name: &str, args: &Value) -> Option<Value> {
         match name {
             "bookmarksState" => {
-                self.data.borrow_mut().bookmarks.load_snapshot(args);
+                let events = self.data.borrow_mut().bookmarks.take_snapshot(args);
+                for (event, event_args) in events {
+                    self.broadcast_permitted("bookmarks", event, event_args);
+                }
                 Some(Value::Null)
             }
             "bookmarksImportBegan" => {
@@ -872,6 +1020,8 @@ impl Dispatcher {
             "cookieChanged" => {
                 let Some(cookie) = args.get("cookie") else { return Some(Value::Null) };
                 let url = cookie_url_for(cookie);
+                // Private windows' cookies: only for the extensions the user allowed there.
+                let is_private = cookie.get("storeId").and_then(Value::as_str) == Some(PRIVATE_COOKIE_STORE);
                 let removed = args.get("removed").and_then(Value::as_bool).unwrap_or(false);
                 let cause = args.get("cause").and_then(Value::as_str).unwrap_or("explicit");
                 let info = json!({ "removed": removed, "cookie": cookie, "cause": cause });
@@ -879,7 +1029,10 @@ impl Dispatcher {
                     .installed_ids()
                     .into_iter()
                     .filter(|id| {
-                        self.with_extension(id, |e| e.permissions.has_api("cookies") && e.permissions.has_host(&url)).unwrap_or(false)
+                        self.with_extension(id, |e| {
+                            (!is_private || e.private_allowed) && e.permissions.has_api("cookies") && e.permissions.has_cookies_of(&url)
+                        })
+                        .unwrap_or(false)
                     })
                     .collect();
                 for id in targets {
@@ -990,7 +1143,7 @@ impl Dispatcher {
         if split_url(url).is_none() {
             return Err(ApiError::invalid(format!("Invalid url: '{url}'")));
         }
-        let allowed = self.with_ext(call, |e| Ok(e.permissions.has_host(url)))?;
+        let allowed = self.with_ext(call, |e| Ok(e.permissions.has_cookies_of(url)))?;
         if !allowed {
             return Err(ApiError::new(ErrorKind::PermissionDenied, format!("No host permissions for cookies at url: \"{url}\".")));
         }
@@ -1037,7 +1190,7 @@ impl Dispatcher {
                         .into_iter()
                         .filter(|c| {
                             let u = cookie_url_for(c);
-                            this.with_extension(&ext_id, |e| e.permissions.has_host(&u)).unwrap_or(false)
+                            this.with_extension(&ext_id, |e| e.permissions.has_cookies_of(&u)).unwrap_or(false)
                         })
                         .collect();
                     Ok(Value::Array(filtered))
@@ -1177,20 +1330,26 @@ impl Dispatcher {
                 if !details.is_object() {
                     return reply(Err(ApiError::invalid("bookmark must be an object")));
                 }
-                let created = match self.data.borrow_mut().bookmarks.create(details, now) {
-                    Ok(n) => n,
+                let (parent_id, index, url) = match self.data.borrow().bookmarks.check_create(details) {
+                    Ok(plan) => plan,
                     Err(e) => return reply(Err(ApiError::runtime(e))),
                 };
-                let id = created["id"].as_str().unwrap_or("").to_string();
-                let host_call = ApiCall {
-                    extension_id: call.extension_id.clone(),
-                    function: "host.bookmarks.create".into(),
-                    args: vec![created.clone()],
-                    caller: call.caller.clone(),
-                };
-                self.host.call_browser(&host_call, Box::new(|_| {}));
-                self.broadcast_permitted("bookmarks", "bookmarks.onCreated", vec![json!(id), created.clone()]);
-                reply(Ok(created));
+                let title = details.get("title").and_then(Value::as_str).unwrap_or("");
+                let mut req = json!({ "parentId": parent_id, "index": index, "title": title });
+                if let Some(url) = url {
+                    req["url"] = json!(url);
+                }
+                let details = details.clone();
+                self.host_call(call, "host.bookmarks.create", req, reply, move |this, placed| {
+                    // Already told by a report of the browser's bookmarks.
+                    let known = placed.get("id").and_then(Value::as_str).and_then(|id| this.data.borrow().bookmarks.node_json(id, false));
+                    if let Some(node) = known {
+                        return Ok(node);
+                    }
+                    let created = this.data.borrow_mut().bookmarks.create(&details, &placed, now).map_err(ApiError::runtime)?;
+                    this.broadcast_permitted("bookmarks", "bookmarks.onCreated", vec![created["id"].clone(), created.clone()]);
+                    Ok(created)
+                });
             }
             "update" => {
                 let Some(id) = call.arg(0).as_str() else {
@@ -1200,19 +1359,24 @@ impl Dispatcher {
                 if !changes.is_object() {
                     return reply(Err(ApiError::invalid("changes must be an object")));
                 }
-                let (node, change_info) = match self.data.borrow_mut().bookmarks.update(id, changes) {
-                    Ok(pair) => pair,
-                    Err(e) => return reply(Err(ApiError::runtime(e))),
-                };
-                let host_call = ApiCall {
-                    extension_id: call.extension_id.clone(),
-                    function: "host.bookmarks.update".into(),
-                    args: vec![json!({ "id": id, "title": node["title"], "url": node.get("url") })],
-                    caller: call.caller.clone(),
-                };
-                self.host.call_browser(&host_call, Box::new(|_| {}));
-                self.broadcast_permitted("bookmarks", "bookmarks.onChanged", vec![json!(id), change_info]);
-                reply(Ok(node));
+                if let Err(e) = self.data.borrow().bookmarks.check_update(id, changes) {
+                    return reply(Err(ApiError::runtime(e)));
+                }
+                let mut req = json!({ "id": id });
+                for key in ["title", "url"] {
+                    if let Some(text) = changes.get(key).and_then(Value::as_str) {
+                        req[key] = json!(text);
+                    }
+                }
+                let (id, changes) = (id.to_string(), changes.clone());
+                self.host_call(call, "host.bookmarks.update", req, reply, move |this, _| {
+                    let before = this.data.borrow().bookmarks.node_json(&id, false);
+                    let (node, change_info) = this.data.borrow_mut().bookmarks.update(&id, &changes).map_err(ApiError::runtime)?;
+                    if before.as_ref() != Some(&node) {
+                        this.broadcast_permitted("bookmarks", "bookmarks.onChanged", vec![json!(id), change_info]);
+                    }
+                    Ok(node)
+                });
             }
             "move" => {
                 let Some(id) = call.arg(0).as_str() else {
@@ -1222,37 +1386,41 @@ impl Dispatcher {
                 if !dest.is_object() {
                     return reply(Err(ApiError::invalid("destination must be an object")));
                 }
-                let (node, move_info) = match self.data.borrow_mut().bookmarks.move_node(id, dest, now) {
-                    Ok(pair) => pair,
+                let (parent_id, index) = match self.data.borrow().bookmarks.check_move(id, dest) {
+                    Ok(place) => place,
                     Err(e) => return reply(Err(ApiError::runtime(e))),
                 };
-                let host_call = ApiCall {
-                    extension_id: call.extension_id.clone(),
-                    function: "host.bookmarks.move".into(),
-                    args: vec![json!({ "id": id, "parentId": move_info["parentId"], "index": move_info["index"] })],
-                    caller: call.caller.clone(),
-                };
-                self.host.call_browser(&host_call, Box::new(|_| {}));
-                self.broadcast_permitted("bookmarks", "bookmarks.onMoved", vec![json!(id), move_info]);
-                reply(Ok(node));
+                let req = json!({ "id": id, "parentId": parent_id, "index": index });
+                let id = id.to_string();
+                self.host_call(call, "host.bookmarks.move", req, reply, move |this, placed| {
+                    // The browser may keep its folders above its bookmarks, so it says where the node really went.
+                    let index = placed.get("index").and_then(Value::as_u64).unwrap_or(index as u64);
+                    let dest = json!({ "parentId": parent_id, "index": index });
+                    let (node, move_info) = this.data.borrow_mut().bookmarks.move_node(&id, &dest, now).map_err(ApiError::runtime)?;
+                    if move_info["parentId"] != move_info["oldParentId"] || move_info["index"] != move_info["oldIndex"] {
+                        this.broadcast_permitted("bookmarks", "bookmarks.onMoved", vec![json!(id), move_info]);
+                    }
+                    Ok(node)
+                });
             }
             "remove" | "removeTree" => {
                 let Some(id) = call.arg(0).as_str() else {
                     return reply(Err(ApiError::invalid("id must be a string")));
                 };
-                let remove_info = match self.data.borrow_mut().bookmarks.remove(id, op == "removeTree", now) {
-                    Ok(info) => info,
-                    Err(e) => return reply(Err(ApiError::runtime(e))),
-                };
-                let host_call = ApiCall {
-                    extension_id: call.extension_id.clone(),
-                    function: "host.bookmarks.remove".into(),
-                    args: vec![json!({ "id": id, "recursive": op == "removeTree" })],
-                    caller: call.caller.clone(),
-                };
-                self.host.call_browser(&host_call, Box::new(|_| {}));
-                self.broadcast_permitted("bookmarks", "bookmarks.onRemoved", vec![json!(id), remove_info]);
-                reply(Ok(Value::Null));
+                let recursive = op == "removeTree";
+                if let Err(e) = self.data.borrow().bookmarks.check_remove(id, recursive) {
+                    return reply(Err(ApiError::runtime(e)));
+                }
+                let req = json!({ "id": id, "recursive": recursive });
+                let id = id.to_string();
+                self.host_call(call, "host.bookmarks.remove", req, reply, move |this, _| {
+                    if !this.data.borrow().bookmarks.nodes.contains_key(&id) {
+                        return Ok(Value::Null);
+                    }
+                    let remove_info = this.data.borrow_mut().bookmarks.remove(&id, recursive, now).map_err(ApiError::runtime)?;
+                    this.broadcast_permitted("bookmarks", "bookmarks.onRemoved", vec![json!(id), remove_info]);
+                    Ok(Value::Null)
+                });
             }
             _ => reply(Err(ApiError::new(ErrorKind::Unhandled, format!("bookmarks.{op}")))),
         }
@@ -1666,7 +1834,7 @@ impl Dispatcher {
                         let req = json!({ "url": tab.url, "active": true, "pinned": tab.pinned });
                         let ext_id = call.extension_id.clone();
                         self.host_call(call, "host.tabs.create", req, reply, move |this, v| {
-                            let tid = v.get("tabId").and_then(Value::as_i64);
+                            let tid = crate::browser_api::reported_id(&v, "tabId");
                             let restored = tid
                                 .and_then(|id| this.browser.borrow().tab(id).cloned())
                                 .and_then(|t| this.with_visibility(&ext_id, |vis| tab_json(&t, vis)))
@@ -1679,7 +1847,7 @@ impl Dispatcher {
                         let req = json!({ "urls": urls, "focused": true, "incognito": false, "type": window.kind });
                         let ext_id = call.extension_id.clone();
                         self.host_call(call, "host.windows.create", req, reply, move |this, v| {
-                            let wid = v.get("windowId").and_then(Value::as_i64);
+                            let wid = crate::browser_api::reported_id(&v, "windowId");
                             let restored = wid
                                 .and_then(|id| this.browser.borrow().window(id).cloned())
                                 .and_then(|w| this.with_visibility(&ext_id, |vis| window_json(&w, true, vis)))
@@ -1981,6 +2149,117 @@ mod tests {
         assert!(names.contains(&"bookmarks.onChanged".into()));
         assert!(names.contains(&"bookmarks.onMoved".into()));
         assert!(names.contains(&"bookmarks.onRemoved".into()));
+    }
+
+    fn fired(host: &FakeHost) -> Vec<(String, Vec<Value>)> {
+        host.events.borrow_mut().drain(..).map(|(_, event, args)| (event, args)).collect()
+    }
+
+    #[test]
+    fn a_bookmark_the_browser_refuses_is_an_error_and_changes_nothing() {
+        let (d, host) = setup(r#"{"manifest_version":3,"name":"B","version":"1","permissions":["bookmarks"]}"#);
+        let made = call(&d, "bookmarks.create", vec![json!({"parentId": "1", "title": "Kept", "url": "https://a.test/"})]).unwrap();
+        let before = call(&d, "bookmarks.getTree", vec![]).unwrap();
+        fired(&host);
+        *host.reply_fn.borrow_mut() = Some(Box::new(|_, _| Err(ApiError::runtime("the disk is full"))));
+        for (function, args) in [
+            ("bookmarks.create", vec![json!({"title": "New", "url": "https://b.test/"})]),
+            ("bookmarks.update", vec![made["id"].clone(), json!({"title": "Renamed"})]),
+            ("bookmarks.move", vec![made["id"].clone(), json!({"parentId": "2"})]),
+            ("bookmarks.remove", vec![made["id"].clone()]),
+        ] {
+            assert_eq!(call(&d, function, args).unwrap_err().message, "the disk is full", "{function}");
+        }
+        assert_eq!(call(&d, "bookmarks.getTree", vec![]).unwrap(), before);
+        assert_eq!(fired(&host), vec![]);
+    }
+
+    #[test]
+    fn a_new_bookmark_takes_the_id_and_place_the_browser_gives_it() {
+        let (d, host) = setup(r#"{"manifest_version":3,"name":"B","version":"1","permissions":["bookmarks"]}"#);
+        let tree = |children: Value| {
+            json!({"defaultParentId": "2", "root": {"id": "0", "title": "", "children": [
+                {"id": "1", "title": "Bar", "children": children}, {"id": "2", "title": "Other", "children": []},
+            ]}})
+        };
+        d.host_event("bookmarksState", &tree(json!([{"id": "19", "title": "Folder", "children": []}])));
+        assert_eq!(fired(&host), vec![], "the first report is the starting point");
+
+        // Zendia keeps folders above bookmarks, so index 0 becomes 1.
+        *host.reply_fn.borrow_mut() = Some(Box::new(|_, _| Ok(json!({"id": "12", "index": 1, "dateAdded": 5000}))));
+        let made =
+            call(&d, "bookmarks.create", vec![json!({"parentId": "1", "index": 0, "title": "A", "url": "https://a.test/"})]).unwrap();
+        assert_eq!((&made["id"], &made["index"], &made["dateAdded"]), (&json!("12"), &json!(1), &json!(5000)));
+        assert_eq!(host.calls.borrow().last().unwrap().1, json!({"parentId": "1", "index": 0, "title": "A", "url": "https://a.test/"}));
+        assert_eq!(fired(&host).len(), 1);
+
+        // The browser's own report of it is no second event.
+        d.host_event(
+            "bookmarksState",
+            &tree(json!([{"id": "19", "title": "Folder", "children": []}, {"id": "12", "title": "A", "url": "https://a.test/"}])),
+        );
+        assert_eq!(fired(&host), vec![]);
+        // Without a parent it goes to the folder the browser names.
+        call(&d, "bookmarks.create", vec![json!({"title": "B", "url": "https://b.test/"})]).unwrap();
+        assert_eq!(host.calls.borrow().last().unwrap().1["parentId"], "2");
+    }
+
+    #[test]
+    fn what_the_user_does_to_bookmarks_fires_events() {
+        let (d, host) = setup(r#"{"manifest_version":3,"name":"B","version":"1","permissions":["bookmarks"]}"#);
+        let page = |id: &str| json!({"id": id, "title": id, "url": format!("https://{id}.test/")});
+        let report = |bar: Vec<Value>, other: Vec<Value>| {
+            d.host_event(
+                "bookmarksState",
+                &json!({"root": {"id": "0", "title": "", "children": [
+                    {"id": "1", "title": "Bar", "children": bar}, {"id": "2", "title": "Other", "children": other},
+                ]}}),
+            );
+            fired(&host)
+        };
+        let folder = |children: Vec<Value>| json!({"id": "f", "title": "Folder", "children": children});
+        report(vec![page("a"), page("b"), page("c")], vec![]);
+        assert_eq!(call(&d, "bookmarks.getChildren", vec![json!("1")]).unwrap().as_array().unwrap().len(), 3);
+        assert_eq!(report(vec![page("a"), page("b"), page("c")], vec![]), vec![]);
+
+        let events = report(vec![page("b"), page("c"), page("a")], vec![]);
+        assert_eq!(
+            events,
+            vec![("bookmarks.onMoved".into(), vec![json!("a"), json!({"parentId": "1", "index": 2, "oldParentId": "1", "oldIndex": 0})])]
+        );
+        let events = report(vec![page("a"), page("c"), page("b")], vec![]);
+        assert_eq!(events, vec![("bookmarks.onChildrenReordered".into(), vec![json!("1"), json!({"childIds": ["a", "c", "b"]})])]);
+
+        // A new folder that takes a bookmark along: the folder first, then the move into it.
+        let events = report(vec![page("a"), page("b")], vec![folder(vec![page("c")])]);
+        let names: Vec<&str> = events.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, ["bookmarks.onCreated", "bookmarks.onMoved"]);
+        assert_eq!(events[1].1, vec![json!("c"), json!({"parentId": "f", "index": 0, "oldParentId": "1", "oldIndex": 1})]);
+
+        let mut renamed = page("a");
+        renamed["title"] = json!("Renamed");
+        let events = report(vec![renamed.clone(), page("b")], vec![folder(vec![page("c")])]);
+        assert_eq!(events, vec![("bookmarks.onChanged".into(), vec![json!("a"), json!({"title": "Renamed", "url": "https://a.test/"})])]);
+
+        // A removed folder is one event, with what was in it.
+        let events = report(vec![renamed, page("b")], vec![]);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].0, "bookmarks.onRemoved");
+        assert_eq!(events[0].1[1]["node"]["children"][0]["id"], "c");
+    }
+
+    #[test]
+    fn private_cookie_changes_reach_only_extensions_allowed_there() {
+        let (d, host) =
+            setup(r#"{"manifest_version":3,"name":"C","version":"1","permissions":["cookies"],"host_permissions":["https://a.test/*"]}"#);
+        let change = json!({"removed": false, "cause": "explicit",
+                            "cookie": {"name": "k", "domain": "a.test", "path": "/", "secure": true, "storeId": "1"}});
+        d.host_event("cookieChanged", &change);
+        assert_eq!(fired(&host), vec![]);
+        d.set_private_allowed(ID, true);
+        fired(&host);
+        d.host_event("cookieChanged", &change);
+        assert_eq!(fired(&host).len(), 1);
     }
 
     #[test]

@@ -287,10 +287,14 @@ pub struct Request {
     pub initiator_host: Option<String>,
     /// Host of the tab's top document, for `topDomains`.
     pub top_host: Option<String>,
+    /// The page the request is for, which is what the user's site rules go by. `None` when it is for none.
+    pub page: Option<String>,
     pub tab_id: i64,
     pub third_party: bool,
     /// Present once the response headers arrived: names lowercased.
     pub response_headers: Option<Vec<(String, String)>>,
+    /// Made by a private window: only extensions allowed in private windows hear of it or act on it.
+    pub incognito: bool,
 }
 
 impl Request {
@@ -328,9 +332,11 @@ impl Request {
             resource_type,
             initiator_host,
             top_host: None,
+            page: None,
             tab_id,
             third_party,
             response_headers: None,
+            incognito: false,
         })
     }
 
@@ -945,10 +951,12 @@ pub fn compile_regex(pattern: &str, case_sensitive: bool) -> Result<Regex, Regex
     if pattern.is_empty() || !pattern.is_ascii() {
         return Err(RegexProblem::SyntaxError);
     }
-    RegexBuilder::new(pattern).case_insensitive(!case_sensitive).size_limit(REGEX_SIZE_LIMIT).build().map_err(|e| match e {
-        regex::Error::CompiledTooBig(_) => RegexProblem::MemoryLimitExceeded,
-        _ => RegexProblem::SyntaxError,
-    })
+    RegexBuilder::new(pattern).case_insensitive(!case_sensitive).size_limit(REGEX_SIZE_LIMIT).dfa_size_limit(64 * 1024).build().map_err(
+        |e| match e {
+            regex::Error::CompiledTooBig(_) => RegexProblem::MemoryLimitExceeded,
+            _ => RegexProblem::SyntaxError,
+        },
+    )
 }
 
 /// RE2's `\1` substitution syntax, as `regex` wants it (`${1}`); `\\` is a literal backslash.
@@ -978,6 +986,10 @@ fn substitution_template(sub: &str) -> String {
 impl Rule {
     /// Parses and validates one rule. `session` allows the conditions only session rules may use (`tabIds`).
     pub fn parse(v: &Value, session: bool) -> Result<Rule, String> {
+        Self::parse_inner(v, session, true)
+    }
+
+    fn parse_inner(v: &Value, session: bool, keep_source: bool) -> Result<Rule, String> {
         let obj = v.as_object().ok_or("A rule must be an object.")?;
         let id =
             obj.get("id").and_then(Value::as_i64).filter(|i| *i >= 1).ok_or("Rule with an invalid id: \"id\" must be an integer >= 1.")?;
@@ -1136,8 +1148,13 @@ impl Rule {
             (vec![], vec![])
         };
 
-        let mut source = v.clone();
-        source["priority"] = json!(priority);
+        let source = if keep_source {
+            let mut s = v.clone();
+            s["priority"] = json!(priority);
+            s
+        } else {
+            Value::Null
+        };
         Ok(Rule { id, priority, action: kind, redirect, request_headers, response_headers, condition, source })
     }
 
@@ -1430,11 +1447,31 @@ pub fn parse_rules(list: &Value, session: bool, strict: bool) -> Result<(Vec<Rul
     let mut warnings = vec![];
     let mut ids = HashSet::new();
     for item in items {
-        let parsed = Rule::parse(item, session)
+        let parsed = Rule::parse_inner(item, session, true)
             .and_then(|r| if ids.insert(r.id) { Ok(r) } else { Err(format!("Rule with id {} does not have a unique ID.", r.id)) });
         match parsed {
             Ok(r) => rules.push(r),
             Err(e) if strict => return Err(e),
+            Err(e) => warnings.push(e),
+        }
+    }
+    Ok((rules, warnings))
+}
+
+/// Parses a static ruleset JSON file one rule at a time without materializing a full `Value::Array` AST or retaining
+/// unused `Rule::source` JSON trees for static rules.
+fn parse_static_rules_json(text: &str) -> Result<(Vec<Rule>, Vec<String>), String> {
+    let raw_items: Vec<Box<serde_json::value::RawValue>> = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    let mut rules = Vec::with_capacity(raw_items.len());
+    let mut warnings = vec![];
+    let mut ids = HashSet::new();
+    for raw in raw_items {
+        let parsed = serde_json::from_str::<Value>(raw.get())
+            .map_err(|e| e.to_string())
+            .and_then(|item| Rule::parse_inner(&item, false, false))
+            .and_then(|r| if ids.insert(r.id) { Ok(r) } else { Err(format!("Rule with id {} does not have a unique ID.", r.id)) });
+        match parsed {
+            Ok(r) => rules.push(r),
             Err(e) => warnings.push(e),
         }
     }
@@ -1457,8 +1494,7 @@ impl ExtensionRules {
         for set in self.static_rulesets.iter_mut().filter(|s| s.enabled && s.rules.is_none()) {
             let parsed = read(&set.path)
                 .ok_or_else(|| format!("{}: file not found", set.path))
-                .and_then(|text| serde_json::from_str::<Value>(&text).map_err(|e| format!("{}: {e}", set.path)))
-                .and_then(|v| parse_rules(&v, false, false));
+                .and_then(|text| parse_static_rules_json(&text).map_err(|e| format!("{}: {e}", set.path)));
             match parsed {
                 Ok((rules, warnings)) => {
                     set.rules = Some(RuleSet::new(rules));
@@ -1605,8 +1641,17 @@ impl ExtensionRules {
         if let Some(e) = error {
             for (set, was) in self.static_rulesets.iter_mut().zip(before) {
                 set.enabled = was;
+                if !set.enabled {
+                    set.rules = None;
+                }
             }
             return Err(e.into());
+        }
+        // Release compiled rule indices for any rulesets that are now disabled.
+        for set in &mut self.static_rulesets {
+            if !set.enabled {
+                set.rules = None;
+            }
         }
         Ok(())
     }
@@ -1665,6 +1710,9 @@ impl ExtensionRules {
         if let Some(enabled) = saved.get("enabled").and_then(Value::as_array) {
             for set in &mut self.static_rulesets {
                 set.enabled = enabled.iter().any(|v| v.as_str() == Some(&set.id));
+                if !set.enabled {
+                    set.rules = None;
+                }
             }
         }
         if let Some(disabled) = saved.get("disabledRules").and_then(Value::as_object) {

@@ -4,16 +4,81 @@ use crate::encoding::{base64_decode, chrome_extension_id_from_public_key};
 use crate::i18n::I18n;
 use crate::manifest::{BackgroundKind, Diagnostic, Manifest, Severity, parse_manifest};
 use crate::package::{Package, PackageError};
-use std::collections::BTreeMap;
+use crate::zip::{ZipArchive, ZipEntry};
+use std::borrow::Cow;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub const MAX_TOTAL_BYTES: usize = 512 * 1024 * 1024;
+const LAZY_FILE_CACHE_MAX_BYTES: usize = 2 * 1024 * 1024;
+const LAZY_FILE_CACHE_MAX_ENTRY: usize = 512 * 1024;
+
+#[derive(Debug, Default, Clone)]
+struct LazyFileCache {
+    entries: BTreeMap<String, Vec<u8>>,
+    order: VecDeque<String>,
+    total_bytes: usize,
+}
+
+impl LazyFileCache {
+    fn get(&mut self, key: &str) -> Option<Vec<u8>> {
+        let bytes = self.entries.get(key)?.clone();
+        if let Some(pos) = self.order.iter().position(|k| k == key)
+            && let Some(moved) = self.order.remove(pos)
+        {
+            self.order.push_back(moved);
+        }
+        Some(bytes)
+    }
+
+    fn insert(&mut self, key: String, bytes: Vec<u8>) {
+        if bytes.len() > LAZY_FILE_CACHE_MAX_ENTRY {
+            return;
+        }
+        if let Some(old) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.len());
+            self.order.retain(|k| k != &key);
+        }
+        self.total_bytes = self.total_bytes.saturating_add(bytes.len());
+        self.order.push_back(key.clone());
+        self.entries.insert(key, bytes);
+        while self.total_bytes > LAZY_FILE_CACHE_MAX_BYTES && self.order.len() > 1 {
+            if let Some(oldest) = self.order.pop_front()
+                && let Some(removed) = self.entries.remove(&oldest)
+            {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.len());
+            }
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+enum FilesBacking {
+    #[default]
+    Memory,
+    DiskZip {
+        path: PathBuf,
+        archive_offset: u64,
+        entries: BTreeMap<String, ZipEntry>,
+        cache: RefCell<LazyFileCache>,
+    },
+    DiskDir {
+        root: PathBuf,
+        entries: BTreeSet<String>,
+        cache: RefCell<LazyFileCache>,
+    },
+}
 
 /// All files of an extension, keyed by forward-slash relative path.
+///
+/// May hold files in memory (tests, virtual registered scripts) or lazily on disk (`DiskZip` / `DiskDir`) with a small
+/// bounded LRU cache so large packages like uBlock Origin do not keep tens of megabytes of uncompressed resources in RAM.
 #[derive(Debug, Default, Clone)]
 pub struct Files {
     map: BTreeMap<String, Vec<u8>>,
+    backing: FilesBacking,
 }
 
 impl Files {
@@ -38,7 +103,32 @@ impl Files {
         Ok(files)
     }
 
-    /// Reads an unpacked extension directory. Symlinks are skipped so that a directory cannot point outside itself.
+    /// Lazily backs `Files` by an on-disk `.xpi`/`.crx`/`.zip` package using only its central directory index (~40 KB)
+    /// and a 2 MiB LRU read cache, avoiding permanently holding all decompressed extension files in RAM.
+    pub fn from_package_file(path: PathBuf, pkg: &Package) -> Result<Files, PackageError> {
+        let mut entries = BTreeMap::new();
+        let mut total = 0usize;
+        for entry in pkg.archive().entries().iter().filter(|e| !e.is_directory()) {
+            if entry.flags & 1 != 0 {
+                return Err(PackageError::Zip(crate::zip::ZipError::Encrypted));
+            }
+            if entry.uncompressed_size as usize > crate::zip::DEFAULT_MAX_ENTRY_SIZE {
+                return Err(PackageError::Zip(crate::zip::ZipError::TooLarge));
+            }
+            total = total.saturating_add(entry.uncompressed_size as usize);
+            if total > MAX_TOTAL_BYTES {
+                return Err(PackageError::Zip(crate::zip::ZipError::TooLarge));
+            }
+            entries.insert(entry.name.clone(), entry.clone());
+        }
+        let archive_offset = pkg.crx_header().map_or(0, |h| h.archive_offset as u64);
+        Ok(Files {
+            map: BTreeMap::new(),
+            backing: FilesBacking::DiskZip { path, archive_offset, entries, cache: RefCell::new(LazyFileCache::default()) },
+        })
+    }
+
+    /// Reads an unpacked extension directory into memory. Symlinks are skipped so that a directory cannot point outside itself.
     pub fn from_dir(root: &Path) -> io::Result<Files> {
         fn walk(root: &Path, dir: &Path, files: &mut Files, total: &mut usize) -> io::Result<()> {
             for entry in std::fs::read_dir(dir)? {
@@ -73,20 +163,102 @@ impl Files {
         Ok(files)
     }
 
+    /// Indexes an unpacked extension directory on disk without loading all files into RAM up front. Symlinks are skipped.
+    pub fn from_dir_lazy(root: &Path) -> io::Result<Files> {
+        fn walk(root: &Path, dir: &Path, entries: &mut BTreeSet<String>, total: &mut usize) -> io::Result<()> {
+            for entry in std::fs::read_dir(dir)? {
+                let entry = entry?;
+                let meta = std::fs::symlink_metadata(entry.path())?;
+                if meta.file_type().is_symlink() {
+                    continue;
+                }
+                if meta.is_dir() {
+                    walk(root, &entry.path(), entries, total)?;
+                } else if meta.is_file() {
+                    *total = total.saturating_add(meta.len() as usize);
+                    if *total > MAX_TOTAL_BYTES {
+                        return Err(io::Error::other("extension directory is too large"));
+                    }
+                    let rel = entry
+                        .path()
+                        .strip_prefix(root)
+                        .map_err(io::Error::other)?
+                        .components()
+                        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                        .collect::<Vec<_>>()
+                        .join("/");
+                    entries.insert(rel);
+                }
+            }
+            Ok(())
+        }
+        let mut entries = BTreeSet::new();
+        let mut total = 0;
+        walk(root, root, &mut entries, &mut total)?;
+        Ok(Files {
+            map: BTreeMap::new(),
+            backing: FilesBacking::DiskDir { root: root.to_path_buf(), entries, cache: RefCell::new(LazyFileCache::default()) },
+        })
+    }
+
     pub fn get(&self, path: &str) -> Option<&[u8]> {
         self.map.get(normalize_path(path).as_str()).map(Vec::as_slice)
     }
 
+    /// Reads `path` from either the in-memory overlay/map or the lazy on-disk backing store.
+    pub fn read_bytes(&self, path: &str) -> Option<Cow<'_, [u8]>> {
+        let norm = normalize_path(path);
+        if let Some(bytes) = self.map.get(&norm) {
+            return Some(Cow::Borrowed(bytes.as_slice()));
+        }
+        match &self.backing {
+            FilesBacking::Memory => None,
+            FilesBacking::DiskZip { path, archive_offset, entries, cache } => {
+                let entry = entries.get(&norm)?;
+                if let Some(hit) = cache.borrow_mut().get(&norm) {
+                    return Some(Cow::Owned(hit));
+                }
+                let bytes = ZipArchive::read_entry_from_file(path, *archive_offset, entry, crate::zip::DEFAULT_MAX_ENTRY_SIZE).ok()?;
+                cache.borrow_mut().insert(norm, bytes.clone());
+                Some(Cow::Owned(bytes))
+            }
+            FilesBacking::DiskDir { root, entries, cache } => {
+                if !entries.contains(&norm) {
+                    return None;
+                }
+                if let Some(hit) = cache.borrow_mut().get(&norm) {
+                    return Some(Cow::Owned(hit));
+                }
+                let bytes = std::fs::read(root.join(&norm)).ok()?;
+                cache.borrow_mut().insert(norm, bytes.clone());
+                Some(Cow::Owned(bytes))
+            }
+        }
+    }
+
     pub fn text(&self, path: &str) -> Option<String> {
-        self.get(path).map(|b| String::from_utf8_lossy(b).into_owned())
+        self.read_bytes(path).map(|b| String::from_utf8_lossy(&b).into_owned())
     }
 
     pub fn contains(&self, path: &str) -> bool {
-        self.get(path).is_some()
+        let norm = normalize_path(path);
+        if self.map.contains_key(&norm) {
+            return true;
+        }
+        match &self.backing {
+            FilesBacking::Memory => false,
+            FilesBacking::DiskZip { entries, .. } => entries.contains_key(&norm),
+            FilesBacking::DiskDir { entries, .. } => entries.contains(&norm),
+        }
     }
 
     pub fn names(&self) -> impl Iterator<Item = &str> {
-        self.map.keys().map(String::as_str)
+        let backing_iter: Box<dyn Iterator<Item = &str> + '_> = match &self.backing {
+            FilesBacking::Memory => Box::new(std::iter::empty()),
+            FilesBacking::DiskZip { entries, .. } => Box::new(entries.keys().map(String::as_str).filter(|k| !self.map.contains_key(*k))),
+            FilesBacking::DiskDir { entries, .. } => Box::new(entries.iter().map(String::as_str).filter(|k| !self.map.contains_key(*k))),
+        };
+        self.map.keys().map(String::as_str).chain(backing_iter)
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&str, &[u8])> {
@@ -94,11 +266,16 @@ impl Files {
     }
 
     pub fn len(&self) -> usize {
-        self.map.len()
+        let extra = match &self.backing {
+            FilesBacking::Memory => 0,
+            FilesBacking::DiskZip { entries, .. } => entries.keys().filter(|k| !self.map.contains_key(*k)).count(),
+            FilesBacking::DiskDir { entries, .. } => entries.iter().filter(|k| !self.map.contains_key(*k)).count(),
+        };
+        self.map.len() + extra
     }
 
     pub fn is_empty(&self) -> bool {
-        self.map.is_empty()
+        self.len() == 0
     }
 }
 
@@ -146,6 +323,24 @@ fn diag(severity: Severity, field: &str, message: String) -> Diagnostic {
 }
 
 pub fn load_extension(files: &Files, crx_extension_id: Option<&str>) -> Result<LoadedExtension, Vec<Diagnostic>> {
+    load_extension_inner(files, crx_extension_id, None)
+}
+
+/// Like [`load_extension`], but only reads and parses `_locales/*/messages.json` files that can match `ui_locale` or
+/// `manifest.default_locale` (at most 3 locales instead of ~80 in multilingual packages such as uBlock Origin).
+pub fn load_extension_for_locale(
+    files: &Files,
+    crx_extension_id: Option<&str>,
+    ui_locale: &str,
+) -> Result<LoadedExtension, Vec<Diagnostic>> {
+    load_extension_inner(files, crx_extension_id, Some(ui_locale))
+}
+
+fn load_extension_inner(
+    files: &Files,
+    crx_extension_id: Option<&str>,
+    ui_locale: Option<&str>,
+) -> Result<LoadedExtension, Vec<Diagnostic>> {
     let Some(text) = files.text("manifest.json") else {
         return Err(vec![diag(Severity::Error, "manifest.json", "the package has no manifest.json".into())]);
     };
@@ -154,15 +349,23 @@ pub fn load_extension(files: &Files, crx_extension_id: Option<&str>) -> Result<L
     let Some(manifest) = parsed.manifest else { return Err(diagnostics) };
 
     // Locales.
+    let mut has_any_locale = false;
+    let filter_i18n = ui_locale.map(|ui| I18n::new("", &manifest.default_locale, ui));
     let mut locales = vec![];
     for name in files.names() {
         if let Some(rest) = name.strip_prefix("_locales/")
             && let Some((locale, "messages.json")) = rest.split_once('/')
         {
+            has_any_locale = true;
+            if let Some(filter) = &filter_i18n
+                && !filter.wants_locale(locale)
+            {
+                continue;
+            }
             locales.push((locale.to_string(), files.text(name).unwrap_or_default()));
         }
     }
-    if !locales.is_empty() && manifest.default_locale.is_empty() {
+    if has_any_locale && manifest.default_locale.is_empty() {
         diagnostics.push(diag(
             Severity::Error,
             "default_locale",
@@ -246,7 +449,9 @@ pub fn load_extension(files: &Files, crx_extension_id: Option<&str>) -> Result<L
 
     let mut i18n = I18n::new(id.as_deref().unwrap_or(""), &manifest.default_locale, &manifest.default_locale);
     for (locale, text) in &locales {
-        if let Err(e) = i18n.add_locale(locale, text) {
+        if i18n.wants_locale(locale)
+            && let Err(e) = i18n.add_locale(locale, text)
+        {
             diagnostics.push(diag(Severity::Warning, "_locales", e));
         }
     }

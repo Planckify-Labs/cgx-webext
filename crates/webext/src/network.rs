@@ -28,6 +28,7 @@ use crate::dnr::{self, Access, ActionType, Decision, HeaderOp, HeaderRule, Reque
 use crate::host::*;
 use crate::match_pattern::{MatchDialect, MatchPatternSet};
 use crate::registry::Member;
+use crate::site_rules::SiteChoice;
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 
@@ -131,7 +132,11 @@ struct Pending {
     answers: Vec<(u64, Value)>,
     header_rules: Vec<OwnedHeaderRule>,
     reply: Reply,
+    created_at: std::time::Instant,
 }
+
+const MAX_TRACKED_SECURITY_INFO: usize = 512;
+const STALE_PENDING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 #[derive(Debug, Clone)]
 struct OwnedHeaderRule {
@@ -158,8 +163,33 @@ pub struct NetworkState {
     frame_parent: HashMap<(i64, i64), i64>,
     /// `securityInfo` of requests in flight, for Firefox's `webRequest.getSecurityInfo`.
     security: HashMap<String, Value>,
+    security_order: std::collections::VecDeque<String>,
     /// Frames per tab, from navigation events.
     frames: HashMap<i64, HashMap<i64, NavFrame>>,
+    /// The page each tab shows, as its requests tell it (see [`NetworkState::page_of`]).
+    pages: HashMap<i64, String>,
+}
+
+impl NetworkState {
+    /// The page a request is for. The browser reports its tabs apart from their requests, so its list may still name the
+    /// page before: a page's own requests, which name it as their initiator, tell sooner. `tab_url` is what the list says.
+    fn page_of(&mut self, request: &Request, initiator: Option<&str>, frame: (i64, i64), tab_url: Option<String>) -> Option<String> {
+        let page = page_of_initiator(initiator);
+        if request.tab_id < 0 {
+            return page;
+        }
+        if request.resource_type == ResourceType::MainFrame {
+            self.pages.insert(request.tab_id, request.url.clone());
+        } else if let Some(page) = page.filter(|_| frame.0 == 0 || (request.resource_type == ResourceType::SubFrame && frame.1 == 0)) {
+            self.pages.insert(request.tab_id, page);
+        }
+        self.pages.get(&request.tab_id).cloned().or(tab_url)
+    }
+}
+
+/// An initiator is an origin; the rules go by URLs.
+fn page_of_initiator(initiator: Option<&str>) -> Option<String> {
+    initiator.filter(|i| *i != "null").map(|i| format!("{}/", i.trim_end_matches('/')))
 }
 
 fn headers_from_json(v: Option<&Value>) -> Vec<(String, String)> {
@@ -185,15 +215,18 @@ fn foreign(ext: &Extension, url: &str, initiator: Option<&str>) -> bool {
     other(url) || initiator.is_some_and(other)
 }
 
-fn dnr_access(ext: &Extension, url: &str, initiator: Option<&str>, tab_id: i64) -> Access {
+fn dnr_access(ext: &Extension, request: &Request, initiator: Option<&str>) -> Access {
+    let url = request.url.as_str();
     let plain = ext.permissions.has_api("declarativeNetRequest");
     let with_host = ext.permissions.has_api("declarativeNetRequestWithHostAccess");
-    if (!plain && !with_host) || foreign(ext, url, initiator) {
+    let (tab, page) = (Some(request.tab_id), request.page.as_deref());
+    if (!plain && !with_host) || foreign(ext, url, initiator) || !ext.permissions.rules_allow(tab, page, url) {
         return Access::None;
     }
+    let held = |url: &str| ext.permissions.has_host_in(tab, page, url);
     // An origin has no path; host permissions are patterns over URLs.
-    let initiator_ok = initiator.is_none_or(|i| i == "null" || ext.permissions.has_host(&format!("{}/", i.trim_end_matches('/'))));
-    let host_ok = ext.permissions.has_host_for_tab(tab_id, url) && initiator_ok;
+    let initiator_ok = initiator.is_none_or(|i| i == "null" || held(&format!("{}/", i.trim_end_matches('/'))));
+    let host_ok = held(url) && initiator_ok;
     match (host_ok, plain) {
         (true, _) => Access::Full,
         (false, true) => Access::BlockOnly,
@@ -259,16 +292,29 @@ impl Dispatcher {
         let Some(mut request) = Request::new(url, text("method").unwrap_or("GET"), resource_type, initiator, tab_id) else {
             return reply(Ok(json!({})));
         };
-        request.top_host = self.browser.borrow().tab(tab_id).and_then(|t| crate::match_pattern::split_url(&t.url)).map(|u| u.host);
+        let tab_url = self.browser.borrow().tab(tab_id).map(|t| t.url.clone());
+        request.top_host = tab_url.as_deref().and_then(crate::match_pattern::split_url).map(|u| u.host);
+        request.page = self.network.borrow_mut().page_of(&request, initiator, (frame_id, parent_frame_id), tab_url);
+        request.incognito = details.get("incognito").and_then(Value::as_bool).unwrap_or(false)
+            || self.browser.borrow().tab(tab_id).is_some_and(|t| t.incognito);
         if let Some(id) = text("requestId") {
             let mut net = self.network.borrow_mut();
             match stage {
                 Stage::HeadersReceived => {
                     if let Some(info) = details.get("securityInfo").filter(|v| v.is_object()) {
-                        net.security.insert(id.to_string(), info.clone());
+                        if net.security.insert(id.to_string(), info.clone()).is_none() {
+                            net.security_order.push_back(id.to_string());
+                        }
+                        while net.security.len() > MAX_TRACKED_SECURITY_INFO {
+                            if let Some(oldest) = net.security_order.pop_front() {
+                                net.security.remove(&oldest);
+                            } else {
+                                break;
+                            }
+                        }
                     }
                 }
-                Stage::Completed | Stage::ErrorOccurred => {
+                Stage::BeforeRedirect | Stage::Completed | Stage::ErrorOccurred => {
                     net.security.remove(id);
                 }
                 _ => {}
@@ -345,14 +391,37 @@ impl Dispatcher {
                 }),
             ));
         }
-        let pending = Pending { stage, details: details.clone(), waiting, answers: vec![], header_rules, reply };
+        let pending = Pending {
+            stage,
+            details: details.clone(),
+            waiting,
+            answers: vec![],
+            header_rules,
+            reply,
+            created_at: std::time::Instant::now(),
+        };
         if pending.waiting.is_empty() {
             for (context, envelope) in deliveries {
                 self.host.deliver_to_context(context, envelope);
             }
             return self.finish_stage(pending);
         }
-        self.network.borrow_mut().pending.insert(pending_id, pending);
+        let expired: Vec<Pending> = {
+            let mut net = self.network.borrow_mut();
+            let now = pending.created_at;
+            let stale_ids: Vec<u64> = net
+                .pending
+                .iter()
+                .filter(|(_, p)| now.saturating_duration_since(p.created_at) >= STALE_PENDING_TIMEOUT)
+                .map(|(&id, _)| id)
+                .collect();
+            let expired = stale_ids.into_iter().filter_map(|id| net.pending.remove(&id)).collect();
+            net.pending.insert(pending_id, pending);
+            expired
+        };
+        for p in expired {
+            self.finish_stage(p);
+        }
         for (context, envelope) in deliveries {
             self.host.deliver_to_context(context, envelope);
         }
@@ -368,7 +437,8 @@ impl Dispatcher {
         remember_frame_allow: bool,
     ) -> (Option<(String, Decision)>, Vec<OwnedHeaderRule>) {
         let exts = self.extensions.borrow();
-        let mut ordered: Vec<&Extension> = exts.values().filter(|e| e.dnr.has_rules()).collect();
+        let mut ordered: Vec<&Extension> =
+            exts.values().filter(|e| e.dnr.has_rules() && (!request.incognito || e.private_allowed)).collect();
         if ordered.is_empty() {
             return (None, vec![]);
         }
@@ -378,7 +448,7 @@ impl Dispatcher {
         let mut header_rules = vec![];
         let mut net = self.network.borrow_mut();
         for ext in ordered {
-            let access = dnr_access(ext, &request.url, initiator.as_deref(), request.tab_id);
+            let access = dnr_access(ext, request, initiator.as_deref());
             if access == Access::None {
                 continue;
             }
@@ -469,7 +539,12 @@ impl Dispatcher {
         let mut out = vec![];
         for l in net.listeners.iter().filter(|l| l.stage == stage) {
             let Some(ext) = exts.get(&l.extension_id) else { continue };
-            if foreign(ext, &request.url, initiator) || !ext.permissions.has_host_for_tab(request.tab_id, &request.url) {
+            if request.incognito && !ext.private_allowed {
+                continue;
+            }
+            if foreign(ext, &request.url, initiator)
+                || !ext.permissions.has_host_in(Some(request.tab_id), request.page.as_deref(), &request.url)
+            {
                 continue;
             }
             if !parsed.as_ref().is_some_and(|u| l.urls.matches_parsed(u))
@@ -714,6 +789,7 @@ impl Dispatcher {
         net.frame_allow.retain(|(t, _), _| *t != tab_id);
         net.frame_parent.retain(|(t, _), _| *t != tab_id);
         net.frames.remove(&tab_id);
+        net.pages.remove(&tab_id);
     }
 
     // ---- declarativeNetRequest and webNavigation functions ------------------------------------------------------------
@@ -814,6 +890,7 @@ impl Dispatcher {
                 let method = options.get("method").and_then(Value::as_str).unwrap_or("get");
                 let mut request =
                     Request::new(url, method, resource_type, initiator, tab_id).ok_or_else(|| ApiError::runtime("Invalid url"))?;
+                request.page = page_of_initiator(initiator);
                 if let Some(headers) = options.get("responseHeaders").and_then(Value::as_object) {
                     let list = headers
                         .iter()
@@ -830,7 +907,7 @@ impl Dispatcher {
                     request = request.with_response_headers(list);
                 }
                 self.with_ext(call, |e| {
-                    let access = dnr_access(e, url, initiator, tab_id);
+                    let access = dnr_access(e, &request, initiator);
                     let outcome = e.dnr.evaluate(&request, access, None, &e.base_url);
                     let mut matched: Vec<Value> =
                         outcome.decision.iter().map(|d| json!({ "ruleId": d.rule_id, "rulesetId": d.ruleset_id })).collect();
@@ -870,7 +947,7 @@ impl Dispatcher {
                     if !e.permissions.has_api("declarativeNetRequestFeedback") {
                         // With activeTab alone only a tab the user invoked the extension on can be asked about.
                         let granted = match (tab, &tab_url) {
-                            (Some(t), Some(url)) => e.permissions.has_api("activeTab") && e.permissions.has_host_for_tab(t, url),
+                            (Some(t), Some(url)) => e.permissions.has_api("activeTab") && e.permissions.has_host_in(Some(t), Some(url), url),
                             _ => false,
                         };
                         if !granted {
@@ -952,8 +1029,12 @@ impl Dispatcher {
         let time = args.get("timeStamp").and_then(Value::as_f64).unwrap_or(self.host.now_ms() as f64);
         let document_id = args.get("documentId").and_then(Value::as_str);
 
-        let parent_document = {
+        let (parent_document, page) = {
             let mut net = self.network.borrow_mut();
+            if event == "committed" && frame_id == 0 {
+                net.pages.insert(tab_id, url.into());
+            }
+            let page = if frame_id == 0 { Some(url.to_string()) } else { net.pages.get(&tab_id).cloned() };
             let frames = net.frames.entry(tab_id).or_default();
             match event {
                 "committed" => {
@@ -984,7 +1065,7 @@ impl Dispatcher {
                 }
                 _ => {}
             }
-            frames.get(&parent).and_then(|p| p.document_id.clone())
+            (frames.get(&parent).and_then(|p| p.document_id.clone()), page)
         };
         if event == "committed" && frame_id == 0 {
             // Counts on the badge are per page.
@@ -1048,11 +1129,14 @@ impl Dispatcher {
             }
             Value::Object(d)
         };
+        let (private_tab, tab_url) = self.browser.borrow().tab(tab_id).map_or((false, None), |t| (t.incognito, Some(t.url.clone())));
+        let page = page.or(tab_url);
         let targets: Vec<(String, bool)> = self
             .extensions
             .borrow()
             .values()
-            .filter(|e| e.permissions.has_api("webNavigation"))
+            .filter(|e| e.permissions.has_api("webNavigation") && (!private_tab || e.private_allowed))
+            .filter(|e| e.permissions.site_rules().choice_in_page(page.as_deref(), url) != SiteChoice::Off)
             .map(|e| (e.id.clone(), crate::browser_api::is_firefox(e)))
             .collect();
         for (id, firefox) in targets {
@@ -1074,6 +1158,9 @@ impl Dispatcher {
                 format!("No tab with id: {tab_id}.")
             })));
         };
+        if self.with_ext(call, |e| Ok(e.permissions.site_rules().choice_for(&tab_url) == SiteChoice::Off)).unwrap_or(false) {
+            return reply(Ok(Value::Null));
+        }
         let one = member.name == "getFrame";
         let wanted_frame = details.get("frameId").and_then(Value::as_i64);
         let wanted_document = details.get("documentId").and_then(Value::as_str).map(String::from);
@@ -1257,6 +1344,84 @@ mod tests {
 
     fn add_rules(d: &Dispatcher, rules: Value) {
         call(d, "declarativeNetRequest.updateDynamicRules", vec![json!({ "addRules": rules })]).unwrap();
+    }
+
+    #[test]
+    fn private_requests_reach_only_extensions_allowed_in_private_windows() {
+        let (d, _host) = setup(DNR);
+        add_rules(&d, json!([{"id": 1, "action": {"type": "block"}, "condition": {"urlFilter": "||ads.test^"}}]));
+        let private = |url: &str| {
+            let mut r = request(url, "script");
+            r["incognito"] = json!(true);
+            r
+        };
+        assert_eq!(now(&d, "beforeRequest", private("https://ads.test/a.js")), json!({}));
+        assert_eq!(now(&d, "beforeRequest", request("https://ads.test/a.js", "script")), json!({"cancel": true}));
+        d.set_private_allowed(ID, true);
+        assert_eq!(now(&d, "beforeRequest", private("https://ads.test/a.js")), json!({"cancel": true}));
+    }
+
+    fn set_rules(d: &Dispatcher, rules: Value) {
+        assert_eq!(d.host_event("setSiteRules", &json!({ "extensionId": ID, "rules": rules })), Value::Null);
+    }
+
+    #[test]
+    fn the_users_site_rules_go_by_the_page_a_request_is_for() {
+        let (d, _host) = setup(DNR);
+        add_rules(&d, json!([{"id": 1, "action": {"type": "block"}, "condition": {"urlFilter": "||ads.test^"}}]));
+        let from = |page: &str, url: &str, kind: &str| {
+            let mut r = request(url, kind);
+            r["initiator"] = json!(page);
+            r
+        };
+        let blocked = |page: &str| now(&d, "beforeRequest", from(page, "https://ads.test/a.js", "script")) == json!({"cancel": true});
+        assert!(blocked("https://www.site.test") && blocked("https://news.test"));
+
+        set_rules(&d, json!({"sites": {"news.test": "off"}}));
+        assert!(blocked("https://www.site.test") && !blocked("https://news.test"));
+
+        set_rules(&d, json!({"onlyListed": true, "sites": {"news.test": "on"}}));
+        assert!(!blocked("https://www.site.test"));
+        assert!(blocked("https://news.test"), "what a listed page asks for need not be listed itself");
+
+        // A frame deeper in the page: its own requests name the frame, and the page is the one last seen in the tab.
+        let mut inner = from("https://frame.test", "https://ads.test/b.js", "script");
+        (inner["frameId"], inner["parentFrameId"]) = (json!(9), json!(4));
+        assert_eq!(now(&d, "beforeRequest", inner.clone()), json!({"cancel": true}));
+        // The tab goes elsewhere, before the browser has told so.
+        now(&d, "beforeRequest", request("https://www.site.test/", "main_frame"));
+        assert_eq!(now(&d, "beforeRequest", inner), json!({}));
+        assert!(!blocked("https://www.site.test"));
+    }
+
+    #[test]
+    fn web_request_and_navigation_events_stay_away_from_a_site_that_is_off() {
+        let (d, host) = setup(MV2);
+        register(&d, 5, ContextKind::Background, None, None);
+        listen(&d, 5, "webRequest.onBeforeRequest", 1, json!({"urls": ["<all_urls>"]}), json!([])).unwrap();
+        let heard = |page: &str| {
+            let before = delivered_to(&host, 5).len();
+            let mut r = request("https://cdn.test/a.js", "script");
+            r["initiator"] = json!(page);
+            now(&d, "beforeRequest", r);
+            delivered_to(&host, 5).len() > before
+        };
+        assert!(heard("https://bank.test"));
+        set_rules(&d, json!({"sites": {"bank.test": "off", "shop.test": "click"}}));
+        assert!(!heard("https://bank.test") && !heard("https://shop.test") && heard("https://a.test"));
+
+        let (d, host) = setup(DNR);
+        set_rules(&d, json!({"sites": {"bank.test": "off"}}));
+        let navigations = |url: &str, frame: i64| {
+            host.events.borrow_mut().clear();
+            d.host_event("navigation", &json!({"event": "committed", "tabId": 1, "frameId": frame, "url": url}));
+            host.events.borrow().iter().filter(|e| e.1 == "webNavigation.onCommitted").count()
+        };
+        assert_eq!((navigations("https://bank.test/", 0), navigations("https://cdn.test/", 3)), (0, 0));
+        assert_eq!(
+            (navigations("https://a.test/", 0), navigations("https://cdn.test/", 3), navigations("https://bank.test/", 4)),
+            (1, 1, 0)
+        );
     }
 
     #[test]

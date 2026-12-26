@@ -108,16 +108,52 @@ permission trimming and error messages. The browser has three duties:
    with every argument and result is at the top of `crates/webext/src/browser_api.rs`. Calls without the `host.` prefix
    (`cookies.*`, ...) are APIs that are still delegated wholesale; answer them with "<name> is not implemented yet".
 3. **Draw the extension UI and report what the user does.** `webext_host_event` with `uiState` (toolbar buttons: icon,
-   title, badge text and colours, popup URL, enabled, pinned, site access), `contextMenuItems` (the extension items for a
+   title, badge text and colours, popup URL, enabled, pinned, `siteReach`, `siteRules`), `contextMenuItems` (the extension items for a
    context menu about to open), `commands` (shortcuts to register). Report `actionClicked` (answer: a popup URL to open, or
    the core already fired `action.onClicked`), `contextMenuClicked`, `command`, `setActionPinned`. Each of these grants
    `activeTab` for the tab as the browsers do. The core asks you to redraw with the event `__ui.changed` (through
    `dispatch_event`; it is not for extension contexts).
 
+**The websites an extension may run on.** `webext_host_event` with `setSiteRules` `{extensionId, rules}` replaces the user's
+rules, `{onlyListed, sites: {"example.com": "on" | "click" | "off"}, revision}`; the core keeps them. They go by the page a
+document or a request is part of, so say which that is: fill `page_url` and `tab_id` of `content_scripts::Target` and ask
+`content_script_programs_in`. A frame asked about without its page is judged by its own address. Before you make a context
+for a content script, ask `content_scripts::rules_allow` too. Requests carry their page in `initiator`, with `frameId` and
+`parentFrameId`. `uiState` tells `siteReach` (what the manifest allows on the page: `none`, `click`, `always`),
+`siteClicked`, `runsByItself` and `usesWebsites`. Cookies have no port, so a rule for any port of a host counts for them.
+
 `host.scripting.inject` asks you to evaluate `code` as a classic script of each listed frame's document, in the extension's
 content-script context (create it first with `setupProgram`, a content-script program without scripts, if the document has
 none), and to hand the completion value to the context's reporter; see `bridge.__cgxReport` in `crates/webext/src/serve.rs`
 and `ExtensionBridge::run_injection` in Ladybird.
+
+**Bookmarks, notifications, offscreen documents, cookies and idle time** belong to the browser in the same way. An extension
+is told that something worked only after the browser has answered, so answer when it is done, or with an error.
+
+| Primitive | Arguments | Answer |
+|---|---|---|
+| `host.bookmarks.create` | `parentId`, `index`, `title`, `url` (none for a folder) | `{id, index?, dateAdded?}` |
+| `host.bookmarks.update` | `id`, `title?`, `url?` | `null` |
+| `host.bookmarks.move` | `id`, `parentId`, `index` (counted without the node itself) | `{index?}`, where it really went |
+| `host.bookmarks.remove` | `id`, `recursive` | `null` |
+| `host.notifications.show` | the options, `notificationId`, `icon?` (the bytes of a packaged icon); the same id replaces | `null` |
+| `host.notifications.clear` | `notificationId` | `null` |
+| `host.offscreen.create` | `url`, `reasons` | `null`, once the document has loaded |
+| `host.offscreen.close` | none | `null` |
+
+Report with `webext_host_event`:
+
+- `bookmarksState` `{root, defaultParentId?}`: the whole tree, before the first extension runs and after each change. The core
+  compares it with the last one and fires `bookmarks.onCreated/onRemoved/onChanged/onMoved`; a change made for an extension
+  is not reported twice.
+- `cookieChanged` `{cookie, removed, cause}`. A cookie of a private session has `storeId` `"1"` and reaches only extensions
+  allowed there.
+- `idleState` `{idleSeconds, locked}`: when the user has been idle for 15 seconds and for each interval extensions asked for,
+  when they are back, and when the screen is locked or unlocked. The core sends `__idle.changed` (through `dispatch_event`)
+  when an interval changes. `Dispatcher::idle_interval` and `wants_cookie_changes` tell whether anyone listens.
+- `notificationEvent` `{extensionId, notificationId, event, byUser?, buttonIndex?}`, where `event` is `shown`, `clicked`,
+  `buttonClicked` or `closed`.
+- `offscreenClosed` `{extensionId}`: the document went away by itself.
 
 *Ladybird:* `UI/Qt/ExtensionsUI.cpp` (snapshot, primitives, toolbar, panel, popups, shortcuts),
 `LibWebView/WebContentPage.cpp` (frames and injection across processes), `LibWebView/ViewImplementation.cpp` (extension

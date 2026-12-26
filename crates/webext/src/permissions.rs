@@ -2,6 +2,7 @@
 
 use crate::manifest::Manifest;
 use crate::match_pattern::{MatchDialect, MatchPattern, MatchPatternSet, split_url};
+use crate::site_rules::{SiteChoice, SiteRules};
 use std::collections::{BTreeSet, HashMap};
 
 /// Permission strings that are not host patterns. Unknown strings in a manifest are warned about by browsers but do not
@@ -134,6 +135,29 @@ pub struct PermissionState {
     optional_set: MatchPatternSet,
     /// `activeTab` grants: tab id -> origin patterns, valid until the tab navigates or closes.
     active_tab: HashMap<i64, MatchPatternSet>,
+    /// The tabs in which the user clicked the extension's button, with the origin they were on; they end as `active_tab` does.
+    clicked: HashMap<i64, MatchPatternSet>,
+    site_rules: SiteRules,
+}
+
+/// How far an extension can get on a page, by its manifest alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SiteReach {
+    /// It can do nothing there.
+    None,
+    /// Only when the user clicks its button (`activeTab`).
+    Click,
+    Always,
+}
+
+impl SiteReach {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SiteReach::None => "none",
+            SiteReach::Click => "click",
+            SiteReach::Always => "always",
+        }
+    }
 }
 
 impl PermissionState {
@@ -163,32 +187,92 @@ impl PermissionState {
         self.required_api.contains(p) || self.granted_api.contains(p)
     }
 
-    /// Whether the extension may access the given URL via host permissions alone.
+    /// Whether the extension may access the given URL via host permissions alone, on no page in particular.
     pub fn has_host(&self, url: &str) -> bool {
-        self.effective_hosts.matches(url)
+        self.has_host_in(None, None, url)
     }
 
-    pub fn has_host_for_tab(&self, tab_id: i64, url: &str) -> bool {
-        self.has_host(url) || (self.has_api("activeTab") && self.active_tab.get(&tab_id).is_some_and(|s| s.matches(url)))
+    /// Whether the extension may access `url`, which is `page` itself, a frame of it or something it asked for, in `tab`.
+    pub fn has_host_in(&self, tab: Option<i64>, page: Option<&str>, url: &str) -> bool {
+        let held = self.effective_hosts.matches(url)
+            // "Always" on a site also grants the optional hosts there.
+            || (self.site_rules.rule_for(url) == Some(SiteChoice::On) && self.could_request(url))
+            || tab.and_then(|tab| self.active_tab.get(&tab)).is_some_and(|granted| granted.matches(url));
+        held && self.rules_allow(tab, page, url)
     }
 
-    /// Records a user gesture on an extension action for `activeTab`: temporary access to the tab's current origin.
+    /// Whether the extension may have the cookies of `url`'s host.
+    pub fn has_cookies_of(&self, url: &str) -> bool {
+        let choice = self.site_rules.choice_for_cookies(url);
+        choice == SiteChoice::On
+            && (self.effective_hosts.matches(url) || (self.site_rules.rule_for(url) == Some(SiteChoice::On) && self.could_request(url)))
+    }
+
+    /// Whether the user's site rules let the extension at `url` inside `page`. Says nothing of what the manifest allows.
+    pub fn rules_allow(&self, tab: Option<i64>, page: Option<&str>, url: &str) -> bool {
+        match self.site_rules.choice_in_page(page, url) {
+            SiteChoice::On => true,
+            SiteChoice::Off => false,
+            SiteChoice::Click => tab.is_some_and(|tab| self.was_clicked(tab, page.unwrap_or(url))),
+        }
+    }
+
+    pub fn site_rules(&self) -> &SiteRules {
+        &self.site_rules
+    }
+
+    /// Takes the user's new rules. Returns whether they differ.
+    pub fn set_site_rules(&mut self, rules: SiteRules) -> bool {
+        let changed = self.site_rules != rules;
+        self.site_rules = rules;
+        changed
+    }
+
+    /// Whether the manifest lets the extension have `url`'s host, granted now or not.
+    fn could_request(&self, url: &str) -> bool {
+        self.required_set.matches(url) || self.optional_set.matches(url) || self.effective_hosts.matches(url)
+    }
+
+    /// How far the extension can get on `url` when no rule holds it back. `by_other_means`: it works there without host
+    /// permissions, through its content scripts or its network rules.
+    pub fn reach(&self, url: &str, by_other_means: bool) -> SiteReach {
+        if !split_url(url).is_some_and(|u| u.scheme == "file" || (matches!(u.scheme.as_str(), "http" | "https") && !u.host.is_empty())) {
+            SiteReach::None
+        } else if by_other_means || self.could_request(url) {
+            SiteReach::Always
+        } else if self.has_api("activeTab") {
+            SiteReach::Click
+        } else {
+            SiteReach::None
+        }
+    }
+
+    /// Records a user gesture on an extension action: temporary access to the tab's current origin, for `activeTab` and for
+    /// a site where the extension runs only when clicked.
     pub fn grant_active_tab(&mut self, tab_id: i64, url: &str) {
-        if !self.has_api("activeTab") {
+        let choice = self.site_rules.choice_for(url);
+        let Some(u) = split_url(url).filter(|u| !u.host.is_empty() && choice != SiteChoice::Off) else {
             return;
+        };
+        let pattern = format!("{}://{}/*", u.scheme, u.host);
+        let Ok(origin) = MatchPatternSet::from_patterns([pattern.as_str()], MatchDialect::Firefox) else {
+            return;
+        };
+        if self.has_api("activeTab") || (choice == SiteChoice::Click && self.could_request(url)) {
+            self.active_tab.insert(tab_id, origin.clone());
         }
-        if let Some(u) = split_url(url)
-            && !u.host.is_empty()
-        {
-            let pattern = format!("{}://{}/*", u.scheme, u.host);
-            if let Ok(set) = MatchPatternSet::from_patterns([pattern.as_str()], MatchDialect::Firefox) {
-                self.active_tab.insert(tab_id, set);
-            }
-        }
+        // Also where the page itself is not held back: a frame in it may be.
+        self.clicked.insert(tab_id, origin);
+    }
+
+    /// Whether the user clicked the extension's button on `page`, or elsewhere on its site, in this visit of `tab`.
+    pub fn was_clicked(&self, tab: i64, page: &str) -> bool {
+        self.clicked.get(&tab).is_some_and(|clicked| clicked.matches(page))
     }
 
     pub fn revoke_active_tab(&mut self, tab_id: i64) {
         self.active_tab.remove(&tab_id);
+        self.clicked.remove(&tab_id);
     }
 
     pub fn grants_all_hosts(&self) -> bool {
@@ -292,12 +376,19 @@ impl PermissionState {
         }
     }
 
-    /// State to persist across sessions: the optional permissions the user granted.
+    /// State to persist across sessions: the optional permissions the user granted and their site rules.
     pub fn granted_to_json(&self) -> serde_json::Value {
-        serde_json::json!({ "permissions": self.granted_api, "origins": self.granted_hosts })
+        serde_json::json!({ "permissions": self.granted_api, "origins": self.granted_hosts, "siteRules": self.site_rules.to_json() })
     }
 
     pub fn restore_granted(&mut self, v: &serde_json::Value) {
+        if let Some(rules) = v.get("siteRules") {
+            self.site_rules = SiteRules::from_json(rules);
+        } else if let Some(sites) = v.get("siteAccess").and_then(serde_json::Value::as_object) {
+            // Before there were rules: host -> always, or only when clicked.
+            let choice = |always| if always { SiteChoice::On } else { SiteChoice::Click };
+            self.site_rules.sites = sites.iter().filter_map(|(host, always)| Some((host.clone(), choice(always.as_bool()?)))).collect();
+        }
         if let Ok(req) = PermissionRequest::from_json(v) {
             // Only restore what the manifest still allows as optional.
             let allowed: Vec<String> = req.permissions.into_iter().filter(|p| self.optional_api.contains(p)).collect();
@@ -371,17 +462,17 @@ mod tests {
     #[test]
     fn active_tab_is_temporary_and_scoped() {
         let mut s = state(M);
-        assert!(!s.has_host_for_tab(7, "https://z.com/p"));
+        assert!(!s.has_host_in(Some(7), Some("https://z.com/p"), "https://z.com/p"));
         s.grant_active_tab(7, "https://z.com/page");
-        assert!(s.has_host_for_tab(7, "https://z.com/other"));
-        assert!(!s.has_host_for_tab(7, "https://y.com/"));
-        assert!(!s.has_host_for_tab(8, "https://z.com/other"));
+        assert!(s.has_host_in(Some(7), Some("https://z.com/other"), "https://z.com/other"));
+        assert!(!s.has_host_in(Some(7), Some("https://y.com/"), "https://y.com/"));
+        assert!(!s.has_host_in(Some(8), Some("https://z.com/other"), "https://z.com/other"));
         s.revoke_active_tab(7);
-        assert!(!s.has_host_for_tab(7, "https://z.com/other"));
+        assert!(!s.has_host_in(Some(7), Some("https://z.com/other"), "https://z.com/other"));
         // Without the permission, nothing is granted.
         let mut plain = state(r#"{"manifest_version":3,"name":"x","version":"1"}"#);
         plain.grant_active_tab(1, "https://z.com/");
-        assert!(!plain.has_host_for_tab(1, "https://z.com/"));
+        assert!(!plain.has_host_in(Some(1), Some("https://z.com/"), "https://z.com/"));
     }
 
     #[test]
@@ -407,5 +498,75 @@ mod tests {
     fn known_permissions() {
         assert!(is_known_api_permission("storage"));
         assert!(!is_known_api_permission("superpowers"));
+    }
+
+    fn rules(only_listed: bool, sites: &[(&str, SiteChoice)]) -> SiteRules {
+        SiteRules { only_listed, sites: sites.iter().map(|(s, c)| (s.to_string(), *c)).collect(), revision: 0 }
+    }
+
+    const EVERYWHERE: &str =
+        r#"{"manifest_version":2,"name":"x","version":"1","permissions":["<all_urls>"],"optional_permissions":["history"]}"#;
+
+    #[test]
+    fn rules_hold_back_what_the_manifest_grants() {
+        let mut s = state(EVERYWHERE);
+        assert!(s.set_site_rules(rules(false, &[("bank.com", SiteChoice::Off)])));
+        assert!(!s.set_site_rules(rules(false, &[("bank.com", SiteChoice::Off)])), "nothing new");
+        assert!(!s.has_host("https://bank.com/") && s.has_host("https://a.com/"));
+        s.grant_active_tab(1, "https://bank.com/");
+        assert!(!s.has_host_in(Some(1), Some("https://bank.com/"), "https://bank.com/"), "a click does not lift Off");
+        assert!(!s.has_host_in(Some(1), Some("https://bank.com/"), "https://cdn.com/a.js"));
+        assert!(s.has_host_in(Some(1), Some("https://a.com/"), "https://cdn.com/a.js"));
+
+        s.set_site_rules(rules(true, &[("a.com", SiteChoice::On)]));
+        assert!(s.has_host("https://a.com/") && !s.has_host("https://b.com/"));
+        assert!(s.has_host_in(Some(1), Some("https://a.com/"), "https://cdn.com/a.js"));
+        assert!(!s.has_host_in(Some(1), Some("https://b.com/"), "https://a.com/frame"));
+    }
+
+    #[test]
+    fn rules_grant_nothing_the_manifest_does_not_name() {
+        let mut s = state(M);
+        s.set_site_rules(rules(false, &[("evil.com", SiteChoice::On), ("b.com", SiteChoice::On)]));
+        assert!(!s.has_host("https://evil.com/"));
+        assert!(s.has_host("https://b.com/"), "an optional host is granted by \"always\"");
+        assert!(!s.has_host("https://c.com/"));
+    }
+
+    #[test]
+    fn only_when_clicked_lasts_while_the_tab_stays() {
+        let mut s = state(EVERYWHERE);
+        s.set_site_rules(rules(false, &[("shop.com", SiteChoice::Click)]));
+        let shop = Some("https://shop.com/");
+        assert!(!s.has_host("https://shop.com/") && !s.has_host_in(Some(1), shop, "https://cdn.com/a.js"));
+        s.grant_active_tab(1, "https://shop.com/cart");
+        assert!(s.has_host_in(Some(1), shop, "https://shop.com/x") && s.has_host_in(Some(1), shop, "https://cdn.com/a.js"));
+        assert!(!s.has_host_in(Some(2), shop, "https://shop.com/x"));
+        s.revoke_active_tab(1);
+        assert!(!s.has_host_in(Some(1), shop, "https://shop.com/x"));
+    }
+
+    #[test]
+    fn rules_survive_a_restart_and_old_choices_become_rules() {
+        let mut s = state(EVERYWHERE);
+        s.set_site_rules(rules(true, &[("a.com", SiteChoice::On)]));
+        let mut restored = state(EVERYWHERE);
+        restored.restore_granted(&s.granted_to_json());
+        assert_eq!(restored.site_rules(), s.site_rules());
+
+        let mut old = state(EVERYWHERE);
+        old.restore_granted(&serde_json::json!({"siteAccess": {"a.com": false, "b.com": true}}));
+        assert_eq!(old.site_rules(), &rules(false, &[("a.com", SiteChoice::Click), ("b.com", SiteChoice::On)]));
+    }
+
+    #[test]
+    fn reach_by_the_manifest() {
+        let s = state(M);
+        assert_eq!(s.reach("https://www.a.com/", false), SiteReach::Always);
+        assert_eq!(s.reach("https://c.com/", false), SiteReach::Always, "it may ask for it");
+        assert_eq!(s.reach("https://z.com/", false), SiteReach::Click);
+        assert_eq!(s.reach("https://z.com/", true), SiteReach::Always);
+        assert_eq!(s.reach("about:blank", true), SiteReach::None);
+        assert_eq!(state(r#"{"manifest_version":3,"name":"x","version":"1"}"#).reach("https://z.com/", false), SiteReach::None);
     }
 }

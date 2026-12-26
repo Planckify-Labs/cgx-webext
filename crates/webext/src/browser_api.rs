@@ -8,8 +8,8 @@
 //!
 //! | primitive | arguments (one object) | result |
 //! |---|---|---|
-//! | `host.tabs.create` | `windowId?, index?, url?, active, pinned, openerTabId?` | `{ tabId }` |
-//! | `host.tabs.update` | `tabId, url?, active?, pinned?, muted?, highlighted?` | `null` |
+//! | `host.tabs.create` | `windowId?, index?, url?, active, pinned, openerTabId?` | `{ tabId }` (a `tabs.Tab`'s `id` is read too) |
+//! | `host.tabs.update` | `tabId, url?, active?, pinned?, muted?, highlighted?` | `null`, or `{ tabId }` when the tab's id changed |
 //! | `host.tabs.remove` | `tabIds` | `null` |
 //! | `host.tabs.reload` | `tabId, bypassCache` | `null` |
 //! | `host.tabs.navigateHistory` | `tabId, delta` | `null` |
@@ -25,6 +25,14 @@
 //! | `host.windows.remove` | `windowId` | `null` |
 //! | `host.action.openPopup` | `windowId?, popupUrl` | `null` |
 //! | `host.runtime.reload` | (none) | `null` |
+//! | `host.bookmarks.create` | `parentId, index, title, url?` (no `url`: a folder) | `{ id, index?, dateAdded? }` |
+//! | `host.bookmarks.update` | `id, title?, url?` | `null` |
+//! | `host.bookmarks.move` | `id, parentId, index` | `{ index? }`, where it went |
+//! | `host.bookmarks.remove` | `id, recursive` | `null` |
+//! | `host.notifications.show` | the options, `notificationId, type, title, message, iconUrl, icon?`; the same id replaces | `null` |
+//! | `host.notifications.clear` | `notificationId` | `null` |
+//! | `host.offscreen.create` | `url, reasons` | `null` once the page has loaded |
+//! | `host.offscreen.close` | (none) | `null` |
 //!
 //! The host must report the new snapshot before it answers a primitive that changed it, so that the result (a `tabs.Tab`,
 //! a `windows.Window`) reflects the change. Primitives carry the calling extension's id in `ApiCall::extension_id`; the core
@@ -34,7 +42,9 @@ use crate::browser::{self, BrowserState, Change, Visibility, WINDOW_ID_CURRENT, 
 use crate::dispatch::{Dispatcher, Extension};
 use crate::host::*;
 use crate::manifest::{ActionKind, BackgroundKind, ContentScript, RunAt, ScriptWorld};
+use crate::permissions::SiteReach;
 use crate::registry::Member;
+use crate::site_rules::{SiteChoice, SiteRules};
 use crate::ui::{self, ActionProps, Icon, MenuTarget};
 use serde_json::{Map, Value, json};
 
@@ -101,6 +111,13 @@ pub fn handles(full_name: &str) -> bool {
 
 /// The browser Chrome cannot script: other extensions, the stores, and the browser's own pages.
 const CANNOT_ACCESS: &str = "Cannot access contents of the page. Extension manifest must request permission to access the respective host.";
+
+/// The id a primitive reports for the tab or window it made: `key` (`tabId`, `windowId`) as the contract says, or the
+/// `id` of a `tabs.Tab` / `windows.Window` when a host answers with the whole object. A host that answered with an object
+/// once made every `tabs.create` fail, and extensions that wait on it (AdGuard's first-run page) never finish starting.
+pub(crate) fn reported_id(answer: &Value, key: &str) -> Option<i64> {
+    answer.get(key).or_else(|| answer.get("id")).and_then(Value::as_i64)
+}
 
 fn no_tab(id: i64) -> ApiError {
     ApiError::runtime(format!("No tab with id: {id}."))
@@ -253,6 +270,11 @@ fn platform_info() -> Value {
     json!({ "os": os, "arch": arch, "nacl_arch": arch })
 }
 
+/// The Firefox release whose extension APIs cgx-webext answers for Firefox extensions (`runtime.getBrowserInfo`):
+/// the 140 ESR line.
+pub const FIREFOX_COMPAT_VERSION: &str = "140.0";
+pub const FIREFOX_COMPAT_BUILD_ID: &str = "20250623000000";
+
 impl Dispatcher {
     // ---- Plumbing ---------------------------------------------------------------------------------------------------
 
@@ -261,9 +283,53 @@ impl Dispatcher {
         let exts = self.extensions.borrow();
         let e = exts.get(id)?;
         let perms = &e.permissions;
-        let access = |tab: i64, url: &str| perms.has_host_for_tab(tab, url);
-        let vis = Visibility { all_tabs: perms.has_api("tabs"), can_access: &access, firefox: is_firefox(e) };
+        let access = |tab: i64, url: &str| perms.has_host_in(Some(tab), Some(url), url);
+        let off_limits = |url: &str| perms.site_rules().choice_for(url) == SiteChoice::Off;
+        let vis = Visibility {
+            all_tabs: perms.has_api("tabs"),
+            can_access: &access,
+            off_limits: &off_limits,
+            firefox: is_firefox(e),
+            private: e.private_allowed,
+        };
         Some(f(&vis))
+    }
+
+    /// Whether the extension may see and act on private windows and their tabs.
+    pub fn private_allowed(&self, id: &str) -> bool {
+        self.extensions.borrow().get(id).is_some_and(|e| e.private_allowed)
+    }
+
+    /// Whether the extension may be allowed in private windows at all (`"incognito": "not_allowed"` in its manifest forbids it).
+    pub fn can_run_in_private(&self, id: &str) -> bool {
+        self.extensions.borrow().get(id).is_some_and(|e| e.manifest.incognito != "not_allowed")
+    }
+
+    /// Allows or forbids the extension in private windows, as the user chose, and keeps the choice. Returns whether it
+    /// changed.
+    pub fn set_private_allowed(&self, id: &str, allowed: bool) -> bool {
+        let changed = {
+            let mut exts = self.extensions.borrow_mut();
+            let Some(e) = exts.get_mut(id) else { return false };
+            let allowed = allowed && e.manifest.incognito != "not_allowed";
+            e.private_saved = true;
+            std::mem::replace(&mut e.private_allowed, allowed) != allowed
+        };
+        self.host.write_storage(id, "private", if self.private_allowed(id) { "true" } else { "false" });
+        changed
+    }
+
+    /// The browser's own default for an extension the user has made no choice for (Firefox allows none).
+    pub fn default_private_allowed(&self, id: &str, allowed: bool) {
+        let unchosen = self.extensions.borrow().get(id).is_some_and(|e| !e.private_saved);
+        if unchosen {
+            self.set_private_allowed(id, allowed);
+        }
+    }
+
+    /// Whether a tab exists for the extension: private tabs do not for an extension that is not allowed in them.
+    pub(crate) fn tab_visible_to(&self, id: &str, tab_id: i64) -> bool {
+        self.browser.borrow().tab(tab_id).is_some_and(|t| !t.incognito || self.private_allowed(id))
     }
 
     /// The URL of the page that made the call, for resolving relative paths.
@@ -273,24 +339,27 @@ impl Dispatcher {
 
     fn tab_for(&self, call: &ApiCall, tab_id: i64) -> ApiResult {
         let state = self.browser.borrow();
-        let tab = state.tab(tab_id).ok_or_else(|| no_tab(tab_id))?;
+        let tab = state.tab(tab_id).filter(|t| !t.incognito || self.private_allowed(&call.extension_id)).ok_or_else(|| no_tab(tab_id))?;
         Ok(self.with_visibility(&call.extension_id, |v| tab_json(tab, v)).unwrap_or(Value::Null))
     }
 
     fn window_for(&self, call: &ApiCall, window_id: i64, populate: bool) -> ApiResult {
         let state = self.browser.borrow();
-        let w = state.window(window_id).ok_or_else(|| no_window(window_id))?;
+        let w = state
+            .window(window_id)
+            .filter(|w| !w.incognito || self.private_allowed(&call.extension_id))
+            .ok_or_else(|| no_window(window_id))?;
         Ok(self.with_visibility(&call.extension_id, |v| window_json(w, populate, v)).unwrap_or(Value::Null))
     }
 
     fn current_window(&self, call: &ApiCall) -> Option<i64> {
-        self.browser.borrow().current_window(call.caller.tab_id)
+        self.browser.borrow().current_window_for(call.caller.tab_id, self.private_allowed(&call.extension_id))
     }
 
     /// A tab id argument, or the active tab of the caller's current window when it is absent.
     fn tab_or_active(&self, call: &ApiCall, v: &Value) -> Result<i64, ApiError> {
         if let Some(id) = v.as_i64() {
-            if self.browser.borrow().tab(id).is_none() {
+            if !self.tab_visible_to(&call.extension_id, id) {
                 return Err(no_tab(id));
             }
             return Ok(id);
@@ -298,8 +367,8 @@ impl Dispatcher {
         if !v.is_null() {
             return Err(ApiError::invalid("tabId must be an integer"));
         }
+        let window = self.current_window(call).ok_or_else(|| ApiError::runtime("No current window"))?;
         let state = self.browser.borrow();
-        let window = state.current_window(call.caller.tab_id).ok_or_else(|| ApiError::runtime("No current window"))?;
         state.active_tab_of(window).map(|t| t.id).ok_or_else(|| ApiError::runtime("No active tab"))
     }
 
@@ -307,7 +376,9 @@ impl Dispatcher {
         match id {
             None => Ok(None),
             Some(WINDOW_ID_CURRENT) => Ok(self.current_window(call)),
-            Some(id) if self.browser.borrow().window(id).is_some() => Ok(Some(id)),
+            Some(id) if self.browser.borrow().window(id).is_some_and(|w| !w.incognito || self.private_allowed(&call.extension_id)) => {
+                Ok(Some(id))
+            }
             Some(id) => Err(no_window(id)),
         }
     }
@@ -381,9 +452,21 @@ impl Dispatcher {
     /// | `command` | `extensionId, name, tabId?` | like `actionClicked`, or `null` |
     /// | `setShortcut` | `extensionId, name, shortcut` | `{ ok: true }` or `{ error }` |
     /// | `grantActiveTab` | `extensionId, tabId` | `null` |
+    /// | `setSiteRules` | `extensionId, rules` (see [`SiteRules::from_json`]) | `null` |
+    /// | `bookmarksState` | `root` (a `BookmarkTreeNode`), `defaultParentId?` | `null`; fires `bookmarks.*` events |
+    /// | `cookieChanged` | `cookie, removed, cause` | `null`; fires `cookies.onChanged` |
+    /// | `idleState` | `idleSeconds` (0 below 15), `locked` | `null`; fires `idle.onStateChanged` |
+    /// | `notificationEvent` | `extensionId, notificationId, event, byUser?, buttonIndex?` | `null`; fires `notifications.*` |
+    /// | `offscreenClosed` | `extensionId` | `null` |
     pub fn host_event(&self, name: &str, args: &Value) -> Value {
         let id = args.get("extensionId").and_then(Value::as_str).unwrap_or("");
         let tab = args.get("tabId").and_then(Value::as_i64);
+        // The user acts on a private tab: an extension that is not allowed there does not hear of it.
+        if matches!(name, "actionClicked" | "command" | "contextMenuClicked" | "grantActiveTab")
+            && tab.is_some_and(|t| self.browser.borrow().tab(t).is_some() && !self.tab_visible_to(id, t))
+        {
+            return Value::Null;
+        }
         match name {
             "browserState" => match self.set_browser_state(args) {
                 Ok(()) => Value::Null,
@@ -397,6 +480,14 @@ impl Dispatcher {
                     self.persist_ui(id);
                     self.host.dispatch_event(id, "action.onUserSettingsChanged", vec![json!({ "isOnToolbar": pinned })]);
                     self.ui_changed(id, "action");
+                }
+                Value::Null
+            }
+            "setSiteRules" => {
+                let rules = SiteRules::from_json(args.get("rules").unwrap_or(&Value::Null));
+                if self.extensions.borrow_mut().get_mut(id).is_some_and(|e| e.permissions.set_site_rules(rules)) {
+                    self.persist_permissions(id);
+                    self.ui_changed(id, "permissions");
                 }
                 Value::Null
             }
@@ -462,6 +553,7 @@ impl Dispatcher {
             if let Change::TabRemoved { tab_id, .. } = c {
                 self.network_tab_removed(*tab_id);
                 self.platform.borrow_mut().forget_tab(*tab_id);
+                self.data.borrow_mut().sessions.forget_tab(*tab_id);
             }
         }
         self.record_sessions_from_browser_diff(&old, &new);
@@ -469,6 +561,13 @@ impl Dispatcher {
         for id in self.installed_ids() {
             self.with_visibility(&id, |vis| {
                 for c in &changes {
+                    if !vis.private && BrowserState::change_is_private(c, &old, &new) {
+                        // Focus moving to a private window is focus leaving every window the extension knows, as in Firefox.
+                        if matches!(c, Change::FocusChanged(_)) {
+                            events.push((id.clone(), "windows.onFocusChanged", vec![json!(crate::browser::WINDOW_ID_NONE)]));
+                        }
+                        continue;
+                    }
                     if let Some((name, args)) = event_for(c, &new, vis) {
                         events.push((id.clone(), name, args));
                     }
@@ -480,6 +579,30 @@ impl Dispatcher {
             self.host.dispatch_event(&id, name, args);
         }
         Ok(())
+    }
+
+    /// How far the extension can get on `url` when the user's rules let it.
+    fn reach_of(e: &Extension, url: &str) -> SiteReach {
+        let target = crate::content_scripts::Target::new(url, true, None);
+        let by_other_means = e.permissions.has_api("declarativeNetRequest")
+            || !crate::content_scripts::matching_content_scripts(&e.manifest, &target).is_empty();
+        e.permissions.reach(url, by_other_means)
+    }
+
+    /// Whether the extension works on pages without being asked to: one open already shows a change of its rules only once
+    /// it is loaded again.
+    fn runs_by_itself(e: &Extension) -> bool {
+        !e.manifest.content_scripts.is_empty()
+            || ["declarativeNetRequest", "declarativeNetRequestWithHostAccess", "webRequest"].iter().any(|api| e.permissions.has_api(api))
+    }
+
+    /// Whether anything the extension does depends on the website the user is on, so that rules for websites mean something.
+    fn uses_websites(e: &Extension) -> bool {
+        const APIS: &[&str] = &["activeTab", "cookies", "declarativeNetRequest", "tabs", "webNavigation"];
+        !e.manifest.content_scripts.is_empty()
+            || !e.manifest.host_permissions.is_empty()
+            || !e.manifest.optional_host_permissions.is_empty()
+            || APIS.iter().any(|api| e.permissions.has_api(api))
     }
 
     fn grant_active_tab(&self, id: &str, tab: i64) {
@@ -536,7 +659,7 @@ impl Dispatcher {
     }
 
     /// What the browser needs to draw every extension's toolbar button and menu entry, for `tab` (the active tab of the
-    /// window being drawn): `[{ id, name, version, icons, optionsUrl, siteAccess, action: { kind, title, badgeText,
+    /// window being drawn): `[{ id, name, version, icons, optionsUrl, siteReach, siteClicked, runsByItself, siteRules, usesWebsites, action: { kind, title, badgeText,
     /// badgeBackgroundColor, badgeTextColor, popupUrl, enabled, pinned, icon } }]`.
     pub fn ui_state(&self, tab: Option<i64>) -> Value {
         let url = tab.and_then(|t| self.browser.borrow().tab(t).map(|t| t.url.clone()));
@@ -548,13 +671,7 @@ impl Dispatcher {
                 .filter_map(|id| exts.get(id))
                 .map(|e| {
                     let m = &e.manifest;
-                    let site_access = match &url {
-                        None => "none",
-                        Some(u) if e.permissions.has_host(u) => "granted",
-                        Some(u) if tab.is_some_and(|t| e.permissions.has_host_for_tab(t, u)) => "granted",
-                        Some(_) if e.permissions.has_api("activeTab") => "on_click",
-                        Some(_) => "none",
-                    };
+                    let reach = url.as_deref().map_or(SiteReach::None, |u| Self::reach_of(e, u));
                     let options = if m.options_page.is_empty() { Value::Null } else { json!(format!("{}{}", e.base_url, ui::normalize_extension_path(&m.options_page, &e.base_url))) };
                     let a = &e.action;
                     json!({
@@ -564,7 +681,13 @@ impl Dispatcher {
                         "baseUrl": e.base_url,
                         "icons": m.icons.0.iter().map(|(s, p)| json!({ "size": s, "path": ui::normalize_extension_path(p, &e.base_url) })).collect::<Vec<_>>(),
                         "optionsUrl": options,
-                        "siteAccess": site_access,
+                        "siteReach": reach.as_str(),
+                        "siteClicked": tab.zip(url.as_deref()).is_some_and(|(tab, url)| e.permissions.was_clicked(tab, url)),
+                        "runsByItself": Self::runs_by_itself(e),
+                        "siteRules": e.permissions.site_rules().to_json(),
+                        "usesWebsites": Self::uses_websites(e),
+                        "privateAllowed": e.private_allowed,
+                        "canRunInPrivate": m.incognito != "not_allowed",
                         "action": {
                             "kind": Self::action_kind(e),
                             "title": Self::action_title(e, tab),
@@ -695,7 +818,7 @@ impl Dispatcher {
                         return Err(ApiError::invalid("popup must be a string"));
                     }
                     if let Some(path) = p.as_deref().filter(|p| !p.is_empty())
-                        && e.files.get(path).is_none()
+                        && !e.files.contains(path)
                     {
                         return Err(ApiError::runtime(format!("Could not find popup '{path}'")));
                     }
@@ -707,7 +830,7 @@ impl Dispatcher {
                     let icon = ui::parse_icon(details, &e.base_url, caller.as_deref()).map_err(ApiError::invalid)?;
                     let Some(icon) = icon else { return Err(ApiError::invalid("Either path or imageData property must be specified.")) };
                     if let Icon::Paths(paths) = &icon
-                        && let Some((_, missing)) = paths.iter().find(|(_, p)| e.files.get(p).is_none())
+                        && let Some((_, missing)) = paths.iter().find(|(_, p)| !e.files.contains(p))
                     {
                         return Err(ApiError::runtime(format!("Failed to set icon '{missing}': Failed to fetch")));
                     }
@@ -796,14 +919,19 @@ impl Dispatcher {
     /// The items to add to a context menu the browser is about to show: `[{ extensionId, name, items }]` (see
     /// [`ui::menu_tree`]), one entry per extension with items that apply. The browser groups an extension's items under its
     /// name when there is more than one top-level item, as Chrome does.
-    pub fn context_menu_items(&self, _tab: Option<i64>, target: &MenuTarget) -> Value {
+    pub fn context_menu_items(&self, tab: Option<i64>, target: &MenuTarget) -> Value {
+        let (private_tab, url) = tab
+            .and_then(|t| self.browser.borrow().tab(t).map(|t| (t.incognito, t.url.clone())))
+            .unwrap_or((false, target.page_url.clone()));
         let exts = self.extensions.borrow();
         let mut ids: Vec<&String> = exts.keys().collect();
         ids.sort();
         Value::Array(
             ids.into_iter()
                 .filter_map(|id| exts.get(id))
-                .filter(|e| crate::dispatch::permission_granted(&e.permissions, "contextMenus"))
+                .filter(|e| crate::dispatch::permission_granted(&e.permissions, "contextMenus") && (!private_tab || e.private_allowed))
+                // The menu of its own button stays whole.
+                .filter(|e| target.action || e.permissions.site_rules().choice_for(&url) != SiteChoice::Off)
                 .filter_map(|e| {
                     let items = ui::menu_tree(&e.menus, target, Self::action_kind(e));
                     (!items.is_empty()).then(|| json!({ "extensionId": e.id, "name": e.i18n.localize(&e.manifest.name), "items": items }))
@@ -1012,7 +1140,7 @@ impl Dispatcher {
                     }
                     let parsed = RegisteredScript::parse(s, &e.base_url, existing.map(|i| &next[i])).map_err(ApiError::runtime)?;
                     for f in parsed.script.js.iter().chain(&parsed.script.css) {
-                        if e.files.get(f).is_none() {
+                        if !e.files.contains(f) {
                             return Err(ApiError::runtime(format!("Could not load file: '{f}'.")));
                         }
                     }
@@ -1153,7 +1281,10 @@ impl Dispatcher {
                     if crate::store::store_for_url(&url).is_some() {
                         return false;
                     }
-                    this.extensions.borrow().get(&call2.extension_id).is_some_and(|e| e.permissions.has_host_for_tab(target.tab_id, &url))
+                    this.extensions
+                        .borrow()
+                        .get(&call2.extension_id)
+                        .is_some_and(|e| e.permissions.has_host_in(Some(target.tab_id), Some(&tab_url), &url))
                 };
                 let mut permitted = vec![];
                 for (id, url) in &chosen {
@@ -1235,10 +1366,7 @@ impl Dispatcher {
                 .iter()
                 .map(|f| {
                     let path = ui::normalize_extension_path(f, &e.base_url);
-                    e.files
-                        .get(&path)
-                        .map(|b| String::from_utf8_lossy(b).into_owned())
-                        .ok_or_else(|| ApiError::runtime(format!("Could not load file: '{path}'.")))
+                    e.files.text(&path).ok_or_else(|| ApiError::runtime(format!("Could not load file: '{path}'.")))
                 })
                 .collect()
         })
@@ -1338,7 +1466,7 @@ impl Dispatcher {
         let a1 = call.arg(1).clone();
         let tab_then = |id_key: &'static str| {
             move |this: &Dispatcher, call: &ApiCall, v: Value| -> ApiResult {
-                let id = v.get(id_key).and_then(Value::as_i64).ok_or_else(|| ApiError::runtime("The browser did not report the tab"))?;
+                let id = reported_id(&v, id_key).ok_or_else(|| ApiError::runtime("The browser did not report the tab"))?;
                 this.tab_for(call, id)
             }
         };
@@ -1424,7 +1552,10 @@ impl Dispatcher {
                         if rest.get("selected").and_then(Value::as_bool) == Some(true) {
                             args["active"] = json!(true);
                         }
-                        self.host_call(call, "host.tabs.update", args, reply, move |this, _| this.tab_for(&c, tab_id))
+                        // A host whose tab ids follow a tab's view reports the new id when the update loaded an unloaded tab.
+                        self.host_call(call, "host.tabs.update", args, reply, move |this, v| {
+                            this.tab_for(&c, reported_id(&v, "tabId").unwrap_or(tab_id))
+                        })
                     }
                     "discard" => self
                         .host_call(call, "host.tabs.discard", json!({ "tabId": tab_id }), reply, move |this, _| this.tab_for(&c, tab_id)),
@@ -1524,8 +1655,9 @@ impl Dispatcher {
                     return reply(Err(ApiError::runtime("No active tab")));
                 };
                 let allowed = self.with_ext(call, |e| {
-                    Ok(e.permissions.has_host_for_tab(tab.id, &tab.url) && e.permissions.has_host_for_tab(tab.id, &tab.url)
-                        || e.permissions.grants_all_hosts())
+                    let (id, page) = (Some(tab.id), Some(tab.url.as_str()));
+                    Ok(e.permissions.has_host_in(id, page, &tab.url)
+                        || (e.permissions.grants_all_hosts() && e.permissions.rules_allow(id, page, &tab.url)))
                 });
                 if !matches!(allowed, Ok(true)) {
                     return reply(Err(ApiError::runtime("Either the '<all_urls>' or 'activeTab' permission is required.")));
@@ -1573,7 +1705,11 @@ impl Dispatcher {
             "getCurrent" | "getLastFocused" => {
                 // Like Chrome, getLastFocused answers with a window even when none has focus now (the browser is in the
                 // background): the one focused last, else the first normal window.
-                let id = if op == "getCurrent" { self.current_window(call) } else { self.browser.borrow().current_window(None) };
+                let id = if op == "getCurrent" {
+                    self.current_window(call)
+                } else {
+                    self.browser.borrow().current_window_for(None, self.private_allowed(&call.extension_id))
+                };
                 match id {
                     Some(id) => reply(self.window_for(call, id, populate(&a0))),
                     None => reply(Err(ApiError::runtime("No current window"))),
@@ -1583,7 +1719,12 @@ impl Dispatcher {
                 let state = self.browser.borrow();
                 let list = self
                     .with_visibility(&call.extension_id, |v| {
-                        state.windows.iter().filter(|w| types_ok(&a0, w)).map(|w| window_json(w, populate(&a0), v)).collect::<Vec<_>>()
+                        state
+                            .windows
+                            .iter()
+                            .filter(|w| types_ok(&a0, w) && v.sees_window(w))
+                            .map(|w| window_json(w, populate(&a0), v))
+                            .collect::<Vec<_>>()
                     })
                     .unwrap_or_default();
                 reply(Ok(Value::Array(list)))
@@ -1630,10 +1771,7 @@ impl Dispatcher {
                 });
                 let c = call.clone();
                 self.host_call(call, "host.windows.create", args, reply, move |this, v| {
-                    let id = v
-                        .get("windowId")
-                        .and_then(Value::as_i64)
-                        .ok_or_else(|| ApiError::runtime("The browser did not report the window"))?;
+                    let id = reported_id(&v, "windowId").ok_or_else(|| ApiError::runtime("The browser did not report the window"))?;
                     this.window_for(&c, id, true)
                 })
             }
@@ -1672,7 +1810,15 @@ impl Dispatcher {
         match name {
             "runtime.getPlatformInfo" => reply(Ok(platform_info())),
             "runtime.getBrowserInfo" => {
-                reply(Ok(json!({ "name": "Ladybird", "vendor": "Ladybird", "version": env!("CARGO_PKG_VERSION"), "buildID": "0" })))
+                // A Firefox extension is told it runs in Firefox, as Firefox forks tell it: extensions read the vendor
+                // and the major version to pick their code paths, and "Ladybird 0.x" reads as a Firefox too old for
+                // anything.
+                let firefox = self.with_ext(call, |e| Ok(is_firefox(e))).unwrap_or(false);
+                reply(Ok(if firefox {
+                    json!({ "name": "Firefox", "vendor": "Mozilla", "version": FIREFOX_COMPAT_VERSION, "buildID": FIREFOX_COMPAT_BUILD_ID })
+                } else {
+                    json!({ "name": "Ladybird", "vendor": "Ladybird", "version": env!("CARGO_PKG_VERSION"), "buildID": "0" })
+                }))
             }
             "runtime.getVersion" => reply(self.with_ext(call, |e| Ok(json!(e.manifest.version)))),
             "runtime.setUninstallURL" => {
@@ -1717,6 +1863,7 @@ impl Dispatcher {
             }
             "runtime.getContexts" => {
                 let filter = call.arg(0).clone();
+                let offscreen = self.platform.borrow().offscreen.get(&call.extension_id).map(|doc| doc.url.clone());
                 let mut list: Vec<Value> = {
                     let bus = self.bus.borrow();
                     let state = self.browser.borrow();
@@ -1726,6 +1873,7 @@ impl Dispatcher {
                             let kind = match (c.kind, c.tab_id) {
                                 (ContextKind::Background, _) => "BACKGROUND",
                                 (_, Some(_)) => "TAB",
+                                _ if offscreen.is_some() && c.url == offscreen => "OFFSCREEN_DOCUMENT",
                                 _ => "POPUP",
                             };
                             let url = c.url.clone().unwrap_or_default();
@@ -1743,15 +1891,16 @@ impl Dispatcher {
                         })
                         .collect()
                 };
-                if let Some(doc) = self.platform.borrow().offscreen.get(&call.extension_id).cloned() {
+                // Its page has not called an API yet.
+                if let Some(url) = offscreen.filter(|_| !list.iter().any(|c| c["contextType"] == "OFFSCREEN_DOCUMENT")) {
                     list.push(json!({
                         "contextType": "OFFSCREEN_DOCUMENT",
                         "contextId": "00000000-0000-4000-8000-000000000001",
                         "tabId": -1,
                         "windowId": -1,
                         "frameId": 0,
-                        "documentUrl": doc.url,
-                        "documentOrigin": browser::origin_of(&doc.url),
+                        "documentUrl": url,
+                        "documentOrigin": browser::origin_of(&url),
                         "incognito": false,
                     }));
                 }
@@ -1890,7 +2039,8 @@ impl Dispatcher {
             }
             // Private windows and file:// access are not offered to extensions yet, as in a browser where the user did not
             // allow them.
-            "extension.isAllowedIncognitoAccess" | "extension.isAllowedFileSchemeAccess" => reply(Ok(json!(false))),
+            "extension.isAllowedIncognitoAccess" => reply(Ok(json!(self.private_allowed(&call.extension_id)))),
+            "extension.isAllowedFileSchemeAccess" => reply(Ok(json!(false))),
             _ => reply(Err(ApiError::new(ErrorKind::Unhandled, name.to_string()))),
         }
     }
@@ -1933,7 +2083,7 @@ impl Dispatcher {
                 for (n, entry) in options.get(key).and_then(Value::as_array).into_iter().flatten().enumerate() {
                     let path = if let Some(file) = entry.get("file").and_then(Value::as_str) {
                         let path = ui::normalize_extension_path(file, &e.base_url);
-                        if e.files.get(&path).is_none() {
+                        if !e.files.contains(&path) {
                             return Err(ApiError::runtime(format!("Unable to load script: {file}")));
                         }
                         path
@@ -2019,6 +2169,10 @@ mod tests {
         /// What injected code evaluates to, per frame.
         inject_result: RefCell<Value>,
         deliveries: RefCell<Vec<(u64, Value)>>,
+        /// Answer `tabs.create` / `windows.create` with the whole `tabs.Tab` / `windows.Window`, as Zendia did.
+        answers_with_objects: std::cell::Cell<bool>,
+        /// Give a navigated tab a new id, as a host whose tab ids follow views does for an unloaded tab.
+        renumbers_on_navigate: std::cell::Cell<bool>,
     }
 
     impl FakeBrowser {
@@ -2103,10 +2257,23 @@ mod tests {
                         tabs.push((id, a["url"].as_str().unwrap_or("about:blank").into(), a["active"] == json!(true)));
                     }
                     self.push();
-                    json!({ "tabId": id })
+                    if self.answers_with_objects.get() {
+                        json!({ "id": id, "windowId": window, "url": a["url"], "active": a["active"] })
+                    } else {
+                        json!({ "tabId": id })
+                    }
                 }
                 "host.tabs.update" => {
-                    let tab = a["tabId"].as_i64().unwrap();
+                    let mut tab = a["tabId"].as_i64().unwrap();
+                    let mut answer = Value::Null;
+                    if a["url"].is_string() && self.renumbers_on_navigate.get() {
+                        let new_id = self.fresh_id();
+                        for (_, _, tabs) in self.windows.borrow_mut().iter_mut() {
+                            tabs.iter_mut().filter(|e| e.0 == tab).for_each(|e| e.0 = new_id);
+                        }
+                        tab = new_id;
+                        answer = json!({ "tabId": new_id });
+                    }
                     if a["active"] == json!(true) {
                         self.activate(tab);
                     }
@@ -2114,7 +2281,7 @@ mod tests {
                         self.navigate(tab, url);
                     }
                     self.push();
-                    Value::Null
+                    answer
                 }
                 "host.tabs.remove" => {
                     let ids: Vec<i64> = a["tabIds"].as_array().unwrap().iter().filter_map(Value::as_i64).collect();
@@ -2137,7 +2304,11 @@ mod tests {
                     self.windows.borrow_mut().push((id, a["type"].as_str().unwrap_or("normal").into(), vec![(tab, url, true)]));
                     *self.focused.borrow_mut() = id;
                     self.push();
-                    json!({ "windowId": id })
+                    if self.answers_with_objects.get() {
+                        json!({ "id": id, "focused": true, "type": "normal" })
+                    } else {
+                        json!({ "windowId": id })
+                    }
                 }
                 "host.windows.update" => {
                     if a["focused"] == json!(true) {
@@ -2241,6 +2412,26 @@ mod tests {
     }
 
     #[test]
+    fn a_host_answering_with_whole_objects_still_reports_what_it_made() {
+        let (d, b) = setup(r#"{"manifest_version":3,"name":"x","version":"1","permissions":["tabs"]}"#, &[("page.html", "")]);
+        b.answers_with_objects.set(true);
+        let tab = call(&d, "tabs.create", vec![json!({"url": "page.html"})]).expect("a tabs.Tab answer names the tab");
+        assert_eq!(tab["url"], format!("chrome-extension://{ID}/page.html"));
+        let window = call(&d, "windows.create", vec![json!({"url": "https://w.test/"})]).expect("a windows.Window answer names the window");
+        assert_eq!(window["tabs"][0]["url"], "https://w.test/");
+    }
+
+    #[test]
+    fn navigating_a_tab_that_gets_a_new_id_answers_with_the_new_tab() {
+        let (d, b) = setup(r#"{"manifest_version":3,"name":"x","version":"1","permissions":["tabs"]}"#, &[]);
+        b.renumbers_on_navigate.set(true);
+        let updated = call(&d, "tabs.update", vec![json!(11), json!({"url": "https://c.test/"})]).expect("the new id is followed");
+        assert_ne!(updated["id"], 11);
+        assert_eq!(updated["url"], "https://c.test/");
+        assert!(call(&d, "tabs.get", vec![json!(11)]).is_err(), "the old id is gone");
+    }
+
+    #[test]
     fn windows() {
         let (d, b) = setup(r#"{"manifest_version":3,"name":"x","version":"1"}"#, &[("popup.html", "")]);
         let w = call(&d, "windows.create", vec![json!({"url": "popup.html", "type": "popup", "width": 400, "height": 300})]).unwrap();
@@ -2252,6 +2443,66 @@ mod tests {
         assert_eq!(ids(&all), vec![1]);
         assert_eq!(call(&d, "windows.getLastFocused", vec![]).unwrap()["id"], w["id"]);
         assert!(call(&d, "windows.create", vec![json!({"state": "maximized", "width": 3})]).is_err());
+    }
+
+    #[test]
+    fn firefox_extensions_are_told_they_run_in_firefox() {
+        let host = Rc::new(FakeBrowser::default());
+        let d = Dispatcher::new(host.clone(), Registry::builtin());
+        *host.dispatcher.borrow_mut() = Some(d.clone());
+        let manifest = r#"{"manifest_version":2,"name":"x","version":"1","browser_specific_settings":{"gecko":{"id":"x@y"}}}"#;
+        let m = crate::manifest::parse_manifest(manifest).manifest.expect("valid manifest");
+        d.install(ID, m, InstallOptions { base_url: "moz-extension://1234/".into(), locales: vec![], files: Files::new() });
+        let info = call(&d, "runtime.getBrowserInfo", vec![]).unwrap();
+        assert_eq!((info["name"].as_str(), info["vendor"].as_str()), (Some("Firefox"), Some("Mozilla")));
+        assert_eq!(info["version"], FIREFOX_COMPAT_VERSION);
+        assert!(info["version"].as_str().unwrap().split('.').next().unwrap().parse::<u32>().unwrap() >= 128);
+    }
+
+    #[test]
+    fn private_windows_exist_only_for_extensions_allowed_in_them() {
+        let (d, b) = setup(r#"{"manifest_version":3,"name":"x","version":"1","permissions":["tabs","contextMenus"]}"#, &[]);
+        let normal = json!({"id": 1, "type": "normal", "state": "normal", "focused": true, "incognito": false,
+            "tabs": [{"id": 10, "active": true, "url": "https://a.test/", "title": "a", "status": "complete"}]});
+        let mut private = json!({"id": 2, "type": "normal", "state": "normal", "focused": true, "incognito": true,
+            "tabs": [{"id": 20, "active": true, "url": "https://secret.test/", "title": "s", "status": "complete"}]});
+        let mut unfocused = normal.clone();
+        unfocused["focused"] = json!(false);
+        assert_eq!(d.host_event("browserState", &json!({"windows": [normal], "lastFocusedWindowId": 1})), Value::Null);
+        b.events.borrow_mut().clear();
+        assert_eq!(
+            d.host_event("browserState", &json!({"windows": [unfocused.clone(), private.clone()], "lastFocusedWindowId": 2})),
+            Value::Null
+        );
+        let names: Vec<String> = b.events.borrow().iter().map(|(_, n, _)| n.clone()).collect();
+        assert!(!names.iter().any(|n| n == "windows.onCreated" || n == "tabs.onCreated"), "{names:?}");
+        assert_eq!(b.events_named("windows.onFocusChanged"), vec![vec![json!(crate::browser::WINDOW_ID_NONE)]]);
+
+        assert_eq!(ids(&call(&d, "tabs.query", vec![json!({})]).unwrap()), vec![10]);
+        assert_eq!(ids(&call(&d, "tabs.query", vec![json!({"active": true, "currentWindow": true})]).unwrap()), vec![10]);
+        assert_eq!(ids(&call(&d, "tabs.query", vec![json!({"active": true, "lastFocusedWindow": true})]).unwrap()), vec![10]);
+        assert!(call(&d, "tabs.get", vec![json!(20)]).is_err());
+        assert!(call(&d, "tabs.update", vec![json!(20), json!({"url": "https://x.test/"})]).is_err());
+        assert!(call(&d, "windows.get", vec![json!(2)]).is_err());
+        assert_eq!(call(&d, "windows.getAll", vec![]).unwrap().as_array().unwrap().len(), 1);
+        assert_eq!(call(&d, "windows.getLastFocused", vec![]).unwrap()["id"], 1);
+        assert_eq!(call(&d, "extension.isAllowedIncognitoAccess", vec![]).unwrap(), json!(false));
+        assert_eq!(d.host_event("actionClicked", &json!({"extensionId": ID, "tabId": 20})), Value::Null);
+
+        assert!(d.set_private_allowed(ID, true));
+        assert_eq!(b.storage.borrow().get(&(ID.to_string(), "private".to_string())).map(String::as_str), Some("true"));
+        assert_eq!(ids(&call(&d, "tabs.query", vec![json!({})]).unwrap()), vec![10, 20]);
+        assert_eq!(call(&d, "windows.getLastFocused", vec![]).unwrap()["id"], 2);
+        assert_eq!(call(&d, "extension.isAllowedIncognitoAccess", vec![]).unwrap(), json!(true));
+        private["tabs"][0]["title"] = json!("changed");
+        b.events.borrow_mut().clear();
+        d.host_event("browserState", &json!({"windows": [unfocused, private], "lastFocusedWindowId": 2}));
+        assert_eq!(b.events_named("tabs.onUpdated").len(), 1);
+
+        // A choice the user made is kept over the browser's default.
+        assert!(d.set_private_allowed(ID, false));
+        d.default_private_allowed(ID, true);
+        assert!(!d.private_allowed(ID));
     }
 
     #[test]
@@ -2292,6 +2543,49 @@ mod tests {
         assert!(run(&d).is_ok(), "same origin keeps the grant");
         b.navigate(10, "https://elsewhere.test/");
         assert_eq!(run(&d).unwrap_err().message, CANNOT_ACCESS);
+    }
+
+    #[test]
+    fn the_users_site_rules_hold_back_scripts_tabs_and_menus() {
+        let (d, b) = setup(
+            r#"{"manifest_version":3,"name":"x","version":"1","permissions":["tabs","scripting","contextMenus","activeTab"],
+                "host_permissions":["<all_urls>"],"content_scripts":[{"matches":["<all_urls>"],"js":["cs.js"],"all_frames":true}],"action":{}}"#,
+            &[("cs.js", "1")],
+        );
+        call(&d, "contextMenus.create", vec![json!({"id": "m", "title": "M"})]).unwrap();
+        let rules = |rules: Value| d.host_event("setSiteRules", &json!({"extensionId": ID, "rules": rules}));
+        let runs = |url: &str, page: Option<&str>| {
+            let target = crate::content_scripts::Target {
+                page_url: page,
+                tab_id: Some(10),
+                ..crate::content_scripts::Target::new(url, page.is_none(), None)
+            };
+            d.content_script_programs_in(&target) != json!([])
+        };
+        let run = || call(&d, "scripting.executeScript", vec![json!({"target": {"tabId": 10}, "__funcSource": "() => 1"})]).is_ok();
+        let url_seen = || call(&d, "tabs.get", vec![json!(10)]).unwrap().get("url").is_some();
+        let menu = || d.host_event("contextMenuItems", &json!({"tabId": 10, "pageUrl": "https://a.test/"})) != json!([]);
+        assert!(runs("https://a.test/", None) && run() && url_seen() && menu());
+
+        rules(json!({"sites": {"a.test": "off"}}));
+        assert!(!runs("https://a.test/", None) && !run() && !url_seen() && !menu());
+        assert!(!runs("https://cdn.test/f", Some("https://a.test/")), "nor in a frame of that page");
+        assert!(runs("https://b.test/", None) && !runs("https://a.test/f", Some("https://b.test/")));
+        d.host_event("actionClicked", &json!({"extensionId": ID, "tabId": 10}));
+        assert!(!run() && !runs("https://a.test/", None), "a click does not lift it");
+        assert_eq!(d.host_event("uiState", &json!({"tabId": 10}))[0]["siteReach"], "always");
+
+        rules(json!({"onlyListed": true, "sites": {"a.test": "on"}}));
+        assert!(runs("https://a.test/", None) && runs("https://cdn.test/f", Some("https://a.test/")) && run() && url_seen());
+        assert!(!runs("https://b.test/", None) && !runs("https://a.test/f", Some("https://b.test/")));
+
+        rules(json!({"sites": {"a.test": "click"}}));
+        assert!(!runs("https://a.test/", None) && !run() && menu());
+        d.host_event("actionClicked", &json!({"extensionId": ID, "tabId": 10}));
+        assert!(runs("https://a.test/", None) && run());
+        b.navigate(10, "https://elsewhere.test/");
+        b.navigate(10, "https://a.test/");
+        assert!(!run(), "the visit is over");
     }
 
     #[test]

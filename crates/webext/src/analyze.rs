@@ -304,18 +304,23 @@ pub fn manifest_features(m: &Manifest) -> Vec<FeatureUse> {
 
 pub fn analyze(reg: &Registry, manifest: &Manifest, files: &Files) -> Report {
     let mut uses: BTreeMap<String, ApiUse> = BTreeMap::new();
-    for (path, data) in files.iter() {
+    for path in files.names() {
         let lower = path.to_ascii_lowercase();
         if !(lower.ends_with(".js")
             || lower.ends_with(".mjs")
             || lower.ends_with(".cjs")
             || lower.ends_with(".html")
             || lower.ends_with(".htm"))
-            || data.len() > 16 * 1024 * 1024
         {
             continue;
         }
-        let text = String::from_utf8_lossy(data);
+        let Some(data) = files.read_bytes(path) else {
+            continue;
+        };
+        if data.len() > 16 * 1024 * 1024 {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&data);
         for chain in scan_api_chains(&text) {
             let Some((name, member)) = resolve(reg, &chain) else { continue };
             let entry = uses.entry(name.clone()).or_insert_with(|| match &member {
