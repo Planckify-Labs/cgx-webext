@@ -721,7 +721,7 @@ pub unsafe extern "C" fn webext_complete_permission(h: *mut WebExtHandle, token:
     }
 }
 
-/// Fires due alarms; call when the timer armed via `schedule_alarm_check` elapses.
+/// Fires due alarms and ends waits for extensions; call when the timer armed via `schedule_alarm_check` elapses.
 ///
 /// # Safety
 /// `h` must be live.

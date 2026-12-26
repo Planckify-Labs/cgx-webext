@@ -132,11 +132,14 @@ struct Pending {
     answers: Vec<(u64, Value)>,
     header_rules: Vec<OwnedHeaderRule>,
     reply: Reply,
-    created_at: std::time::Instant,
+    /// When the request goes on without the listeners that have not answered.
+    due_ms: i64,
 }
 
 const MAX_TRACKED_SECURITY_INFO: usize = 512;
-const STALE_PENDING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+/// How long a request waits for blocking listeners. One that never answers would keep its page from ever opening. A
+/// request that goes on is not filtered, so the time is well above what a busy content blocker needs.
+const ANSWER_TIMEOUT_MS: i64 = 10_000;
 
 #[derive(Debug, Clone)]
 struct OwnedHeaderRule {
@@ -398,7 +401,7 @@ impl Dispatcher {
             answers: vec![],
             header_rules,
             reply,
-            created_at: std::time::Instant::now(),
+            due_ms: self.host.now_ms() + ANSWER_TIMEOUT_MS,
         };
         if pending.waiting.is_empty() {
             for (context, envelope) in deliveries {
@@ -406,25 +409,29 @@ impl Dispatcher {
             }
             return self.finish_stage(pending);
         }
-        let expired: Vec<Pending> = {
-            let mut net = self.network.borrow_mut();
-            let now = pending.created_at;
-            let stale_ids: Vec<u64> = net
-                .pending
-                .iter()
-                .filter(|(_, p)| now.saturating_duration_since(p.created_at) >= STALE_PENDING_TIMEOUT)
-                .map(|(&id, _)| id)
-                .collect();
-            let expired = stale_ids.into_iter().filter_map(|id| net.pending.remove(&id)).collect();
-            net.pending.insert(pending_id, pending);
-            expired
-        };
-        for p in expired {
-            self.finish_stage(p);
-        }
+        // The request may be the last thing that happens for a while, so a timer has to end the wait, not the next request.
+        self.host.schedule_alarm_check(pending.due_ms);
+        self.network.borrow_mut().pending.insert(pending_id, pending);
         for (context, envelope) in deliveries {
             self.host.deliver_to_context(context, envelope);
         }
+    }
+
+    /// Lets the requests go on whose time to wait is over, with the answers there are. Returns when the next one is due.
+    pub(crate) fn release_overdue_requests(&self, now_ms: i64) -> Option<i64> {
+        let overdue: Vec<Pending> = {
+            let mut net = self.network.borrow_mut();
+            let ids: Vec<u64> = net.pending.iter().filter(|(_, p)| p.due_ms <= now_ms).map(|(&id, _)| id).collect();
+            ids.into_iter().filter_map(|id| net.pending.remove(&id)).collect()
+        };
+        for pending in overdue {
+            for (context_id, _) in &pending.waiting {
+                let extension = self.bus.borrow().context(*context_id).map(|c| c.extension_id.clone()).unwrap_or_default();
+                eprintln!("webext: {extension} did not answer {} in time, so the request goes on without it", pending.stage.event());
+            }
+            self.finish_stage(pending);
+        }
+        self.network.borrow().pending.values().map(|p| p.due_ms).min()
     }
 
     /// Asks every extension's rules. Returns the action that wins and the header rules to apply, most recently installed
@@ -1723,6 +1730,47 @@ mod tests {
         d.context_destroyed(1);
         assert_eq!(slot.borrow_mut().take(), Some(json!({})));
         assert_eq!(d.network_interest()["stages"], json!(["beforeRequest"]), "context 2 still listens");
+    }
+
+    #[test]
+    fn a_listener_that_never_answers_holds_a_request_only_for_a_while() {
+        let (d, host) = setup(MV2);
+        register(&d, 1, ContextKind::Background, None, None);
+        register(&d, 2, ContextKind::ExtensionPage, None, None);
+        listen(&d, 1, "webRequest.onHeadersReceived", 1, json!({"urls": ["<all_urls>"]}), json!(["blocking"])).unwrap();
+        listen(&d, 2, "webRequest.onBeforeRequest", 1, json!({"urls": ["<all_urls>"]}), json!(["blocking"])).unwrap();
+        listen(&d, 1, "webRequest.onBeforeRequest", 2, json!({"urls": ["<all_urls>"]}), json!(["blocking"])).unwrap();
+
+        // Nothing else is loading: only the timer can end the wait.
+        *host.now.borrow_mut() = 5_000;
+        let page = stage(&d, "headersReceived", request("https://x.test/", "main_frame"));
+        let due = 5_000 + ANSWER_TIMEOUT_MS;
+        assert_eq!(host.wakeups.borrow().last(), Some(&due));
+        *host.now.borrow_mut() = 6_000;
+        let blocked = stage(&d, "beforeRequest", request("https://ads.test/a.js", "script"));
+        let envelope = delivered_to(&host, 2)[0].clone();
+        let reply = vec![envelope["replyTo"].clone(), envelope["listenerId"].clone(), json!({"cancel": true})];
+        call_ctx(&d, 2, ContextKind::ExtensionPage, "__webRequest.reply", reply).unwrap();
+
+        *host.now.borrow_mut() = due - 1;
+        d.tick();
+        assert!(page.borrow().is_none(), "it still has time");
+        *host.now.borrow_mut() = due;
+        d.tick();
+        assert_eq!(page.borrow_mut().take(), Some(json!({})));
+        assert!(blocked.borrow().is_none());
+        assert_eq!(host.wakeups.borrow().last(), Some(&(due + 1_000)), "the timer goes on for the other request");
+
+        // What the other listeners answered still counts.
+        *host.now.borrow_mut() = due + 1_000;
+        d.tick();
+        assert_eq!(blocked.borrow_mut().take(), Some(json!({"cancel": true})));
+
+        // An answer that comes too late changes nothing.
+        let envelope = delivered_to(&host, 1)[0].clone();
+        let late = vec![envelope["replyTo"].clone(), envelope["listenerId"].clone(), json!({"cancel": true})];
+        call_ctx(&d, 1, ContextKind::Background, "__webRequest.reply", late).unwrap();
+        assert!(page.borrow().is_none());
     }
 
     #[test]

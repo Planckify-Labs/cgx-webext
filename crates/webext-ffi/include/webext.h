@@ -55,7 +55,8 @@ typedef struct WebExtHostCallbacks {
     void (*call_browser)(void*, WebExtStr, uint64_t);
     /* (user, extension id, PermissionRequest JSON, token); answer with webext_complete_permission. */
     void (*request_permissions)(void*, WebExtStr, WebExtStr, uint64_t);
-    /* The earliest pending alarm is due at this time; call webext_tick then. */
+    /* The earliest pending alarm, or the end of a request's wait for an extension, is due at this time; call webext_tick
+     * then. Without it, a request whose extension never answers waits for ever. */
     void (*schedule_alarm_check)(void*, int64_t);
 } WebExtHostCallbacks;
 

@@ -652,7 +652,8 @@ impl Dispatcher {
         self.host.dispatch_event(id, "runtime.onStartup", vec![]);
     }
 
-    /// Fires due alarms. Call when the host's timer (see `schedule_alarm_check`) elapses.
+    /// Fires due alarms, and ends waits for extensions that did not answer. Call when the host's timer (see
+    /// `schedule_alarm_check`) elapses.
     pub fn tick(&self) {
         let now = self.host.now_ms();
         let mut fired: Vec<(String, Value)> = vec![];
@@ -671,6 +672,7 @@ impl Dispatcher {
         for (id, alarm) in fired {
             self.host.dispatch_event(&id, "alarms.onAlarm", vec![alarm]);
         }
+        let next = [next, self.release_overdue_requests(now)].into_iter().flatten().min();
         if let Some(at) = next {
             self.host.schedule_alarm_check(at);
         }

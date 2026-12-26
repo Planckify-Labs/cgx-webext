@@ -18,7 +18,7 @@ Call these; do not reimplement them.
 | Gate web-page access to those files | `webext_is_web_accessible` | When the requester is not the extension |
 | Build `chrome.*`/`browser.*` | `webext_init_data` + `Shim/webext-shim.js` | When creating a context |
 | Run an API call | `webext_dispatch` | Each call from a context |
-| Fire alarms | `webext_tick` | When the timer from `schedule_alarm_check` elapses |
+| Fire alarms, and let requests go on whose extension never answers | `webext_tick` | When the timer from `schedule_alarm_check` elapses |
 | Tell it about lifecycle | `webext_notify_installed`, `webext_notify_startup` | Install/update, browser start |
 
 And you provide the callbacks in `WebExtHostCallbacks`: persistence (`read_storage`/`write_storage`), time, locale, event
