@@ -588,6 +588,11 @@ impl SettingStore {
         self.get(key, ext_id)
     }
 
+    /// The active boolean override for `key` from the highest-precedence enabled extension, if any.
+    pub fn active_bool(&self, key: &str, is_enabled: &impl Fn(&str) -> bool) -> Option<bool> {
+        self.overrides.get(key)?.iter().rev().find(|(ext, _)| is_enabled(ext)).and_then(|(_, val)| val.as_bool())
+    }
+
     fn drop_extension(&mut self, ext_id: &str) {
         self.overrides.retain(|_, stack| {
             stack.retain(|(e, _)| e != ext_id);
@@ -682,11 +687,29 @@ impl Dispatcher {
                         };
                         let state = self.platform.borrow_mut().settings.set(key, &call.extension_id, value);
                         self.broadcast_permitted(perm, &format!("__setting.onChange:{key}"), vec![state]);
+                        if key.starts_with("privacy.services.") {
+                            let hc = ApiCall {
+                                extension_id: call.extension_id.clone(),
+                                function: "host.settings.changed".into(),
+                                args: vec![json!({ "key": key })],
+                                caller: call.caller.clone(),
+                            };
+                            self.host.call_browser(&hc, Box::new(|_| {}));
+                        }
                         reply(Ok(json!(true)));
                     }
                     "__setting.clear" => {
                         let state = self.platform.borrow_mut().settings.clear(key, &call.extension_id);
                         self.broadcast_permitted(perm, &format!("__setting.onChange:{key}"), vec![state]);
+                        if key.starts_with("privacy.services.") {
+                            let hc = ApiCall {
+                                extension_id: call.extension_id.clone(),
+                                function: "host.settings.changed".into(),
+                                args: vec![json!({ "key": key })],
+                                caller: call.caller.clone(),
+                            };
+                            self.host.call_browser(&hc, Box::new(|_| {}));
+                        }
                         reply(Ok(json!(true)));
                     }
                     _ => unreachable!(),
@@ -706,6 +729,19 @@ impl Dispatcher {
             }
             _ => reply(Err(ApiError::new(ErrorKind::UnknownApi, call.function.clone()))),
         }
+    }
+
+    /// Effective `privacy.services.*` overrides set by enabled extensions, so the browser can yield its built-in
+    /// password manager / autofill to an extension that explicitly disabled them via `chrome.privacy.services.*`.
+    pub fn privacy_service_overrides(&self, is_enabled: impl Fn(&str) -> bool) -> Value {
+        let p = self.platform.borrow();
+        let s = &p.settings;
+        json!({
+            "passwordSavingEnabled": s.active_bool("privacy.services.passwordSavingEnabled", &is_enabled),
+            "autofillEnabled": s.active_bool("privacy.services.autofillEnabled", &is_enabled),
+            "autofillAddressEnabled": s.active_bool("privacy.services.autofillAddressEnabled", &is_enabled),
+            "autofillCreditCardEnabled": s.active_bool("privacy.services.autofillCreditCardEnabled", &is_enabled),
+        })
     }
 
     pub(crate) fn platform_host_event(&self, name: &str, args: &Value) -> Option<Value> {
@@ -3017,5 +3053,48 @@ mod tests {
         assert_eq!(call(&d, "runtime.requestUpdateCheck", vec![]).unwrap()["status"], "no_update");
         call(&d, "runtime.connectNative", vec![json!("com.example.Host"), json!("1.1")]).unwrap();
         call(&d, "runtime.sendNativeMessage", vec![json!("com.example.host"), json!({"ping": 1})]).unwrap();
+    }
+
+    #[test]
+    fn privacy_service_overrides_and_change_notification() {
+        let (d, host) = setup(r#"{"manifest_version":3,"name":"PM","version":"1","permissions":["privacy"]}"#);
+        assert_eq!(
+            d.privacy_service_overrides(|_| true),
+            json!({
+                "passwordSavingEnabled": null,
+                "autofillEnabled": null,
+                "autofillAddressEnabled": null,
+                "autofillCreditCardEnabled": null,
+            })
+        );
+
+        call(&d, "__setting.set", vec![json!("privacy.services.passwordSavingEnabled"), json!({"value": false})]).unwrap();
+        call(&d, "__setting.set", vec![json!("privacy.services.autofillEnabled"), json!({"value": false})]).unwrap();
+        assert_eq!(
+            d.privacy_service_overrides(|id| id == ID),
+            json!({
+                "passwordSavingEnabled": false,
+                "autofillEnabled": false,
+                "autofillAddressEnabled": null,
+                "autofillCreditCardEnabled": null,
+            })
+        );
+        // Disabled extensions do not keep overriding browser services.
+        assert_eq!(
+            d.privacy_service_overrides(|_| false),
+            json!({
+                "passwordSavingEnabled": null,
+                "autofillEnabled": null,
+                "autofillAddressEnabled": null,
+                "autofillCreditCardEnabled": null,
+            })
+        );
+        assert!(
+            host.calls.borrow().iter().any(|(f, a)| f == "host.settings.changed" && a["key"] == "privacy.services.passwordSavingEnabled")
+        );
+
+        call(&d, "__setting.clear", vec![json!("privacy.services.passwordSavingEnabled")]).unwrap();
+        assert_eq!(d.privacy_service_overrides(|_| true)["passwordSavingEnabled"], Value::Null);
+        assert_eq!(d.privacy_service_overrides(|_| true)["autofillEnabled"], json!(false));
     }
 }

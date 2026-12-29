@@ -352,6 +352,23 @@ impl Dispatcher {
         self.bus.borrow_mut().context_created(info)
     }
 
+    /// Registers a web page context for `externally_connectable` messaging (`EXTERNAL_BRIDGE_KEY`).
+    pub fn external_context_created(&self, info: ContextInfo) -> Result<(), ApiError> {
+        if info.extension_id != crate::serve::EXTERNAL_BRIDGE_KEY || info.kind != ContextKind::Other {
+            return Err(err(ErrorKind::InvalidArguments, "invalid external webpage context"));
+        }
+        self.bus.borrow_mut().context_created(info)
+    }
+
+    /// Init payload for a registered `externally_connectable` webpage context.
+    pub fn init_data_for_external_context(&self, context_id: u64) -> Option<Value> {
+        let info = self.bus.borrow().context(context_id)?.clone();
+        if info.extension_id != crate::serve::EXTERNAL_BRIDGE_KEY {
+            return None;
+        }
+        Some(json!({ "contextId": context_id }))
+    }
+
     /// The context is gone (tab closed, navigated away, background shut down). Ports it was on are closed and messages
     /// waiting for it are settled.
     pub fn context_destroyed(&self, context_id: u64) {
@@ -371,7 +388,12 @@ impl Dispatcher {
     }
 
     fn sender_json(&self, info: &ContextInfo) -> Value {
-        let mut sender = json!({ "id": info.extension_id });
+        self.sender_json_for(info, &info.extension_id)
+    }
+
+    fn sender_json_for(&self, info: &ContextInfo, recipient_extension_id: &str) -> Value {
+        let mut sender =
+            if info.extension_id == crate::serve::EXTERNAL_BRIDGE_KEY { json!({}) } else { json!({ "id": info.extension_id }) };
         if let Some(url) = &info.url {
             sender["url"] = json!(url);
             // Chrome's MessageSender.origin; Bitwarden refuses connections from senders without one.
@@ -394,11 +416,29 @@ impl Dispatcher {
                 t.status = "loading".into();
             }
             sender["tab"] = state
-                .and_then(|t| self.with_visibility(&info.extension_id, |v| crate::browser::tab_json(&t, v)))
+                .and_then(|t| self.with_visibility(recipient_extension_id, |v| crate::browser::tab_json(&t, v)))
                 .or_else(|| self.host.describe_tab(tab))
                 .unwrap_or_else(|| json!({ "id": tab }));
         }
         sender
+    }
+
+    /// Whether `sender` (either a web page via `EXTERNAL_BRIDGE_KEY` or another extension) is allowed to message or
+    /// connect to `target_id` according to `target_id`'s `externally_connectable` rules and private-window policy.
+    fn external_sender_allowed(&self, sender: &ContextInfo, target_id: &str) -> bool {
+        let sender_incognito = sender.tab_id.is_some_and(|tab_id| self.browser.borrow().tab(tab_id).is_some_and(|t| t.incognito));
+        if sender_incognito && !self.private_allowed(target_id) {
+            return false;
+        }
+        let exts = self.extensions.borrow();
+        let Some(target) = exts.get(target_id) else {
+            return false;
+        };
+        if sender.extension_id == crate::serve::EXTERNAL_BRIDGE_KEY {
+            sender.url.as_deref().is_some_and(|url| target.manifest.allows_external_url(url))
+        } else {
+            target.manifest.allows_external_extension(&sender.extension_id)
+        }
     }
 
     /// The calling context, which must be registered and belong to the extension named in the call.
@@ -417,21 +457,45 @@ impl Dispatcher {
             Ok(s) => s,
             Err(e) => return reply(Err(e)),
         };
+        if sender.extension_id == crate::serve::EXTERNAL_BRIDGE_KEY {
+            let Some(target_id) = call.args.first().and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+                return reply(Err(ApiError::invalid("sendMessage from a webpage requires a target extensionId")));
+            };
+            if call.args.len() < 2 {
+                return reply(Err(ApiError::invalid("sendMessage needs a message")));
+            }
+            if !self.external_sender_allowed(&sender, target_id) {
+                return reply(Err(ApiError::runtime(NO_RECEIVER)));
+            }
+            let sender_json = self.sender_json_for(&sender, target_id);
+            let effects = self.bus.borrow_mut().send_message(
+                sender.id,
+                call.args[1].clone(),
+                Target::ExternalRuntime { target_extension_id: target_id.to_string() },
+                sender_json,
+                reply,
+            );
+            self.run_effects(effects);
+            return;
+        }
         if call.args.is_empty() {
             return reply(Err(ApiError::invalid("sendMessage needs a message")));
         }
-        let rest = match call.args[0].as_str() {
-            Some(target) if call.args.len() >= 2 => {
-                if target != call.extension_id {
-                    // Messaging other extensions (externally_connectable) is not supported.
-                    return reply(Err(ApiError::runtime(NO_RECEIVER)));
+        let (target, recipient_id, message) = match call.args[0].as_str() {
+            Some(target_id) if call.args.len() >= 2 => {
+                if target_id != call.extension_id {
+                    if !self.external_sender_allowed(&sender, target_id) {
+                        return reply(Err(ApiError::runtime(NO_RECEIVER)));
+                    }
+                    (Target::ExternalRuntime { target_extension_id: target_id.to_string() }, target_id, call.args[1].clone())
+                } else {
+                    (Target::Runtime, call.extension_id.as_str(), call.args[1].clone())
                 }
-                &call.args[1..]
             }
-            _ => &call.args[..],
+            _ => (Target::Runtime, call.extension_id.as_str(), call.args[0].clone()),
         };
-        let sender_json = self.sender_json(&sender);
-        let effects = self.bus.borrow_mut().send_message(sender.id, rest[0].clone(), Target::Runtime, sender_json, reply);
+        let sender_json = self.sender_json_for(&sender, recipient_id);
+        let effects = self.bus.borrow_mut().send_message(sender.id, message, target, sender_json, reply);
         self.run_effects(effects);
     }
 
@@ -458,20 +522,39 @@ impl Dispatcher {
     fn connect(&self, call: &ApiCall, for_tab: bool) -> ApiResult {
         let sender = self.calling_context(call)?;
         let args = &call.args;
-        let (target, rest): (Target, &[Value]) = if for_tab {
+        let (target, recipient_id, rest): (Target, String, &[Value]) = if for_tab {
             let info = args.get(1).filter(|v| v.is_object());
-            (parse_tab_target(args.first(), info)?, args.get(1..).unwrap_or(&[]))
+            (parse_tab_target(args.first(), info)?, call.extension_id.clone(), args.get(1..).unwrap_or(&[]))
+        } else if sender.extension_id == crate::serve::EXTERNAL_BRIDGE_KEY {
+            let target_id = args
+                .first()
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| ApiError::invalid("connect from a webpage requires a target extensionId"))?;
+            if !self.external_sender_allowed(&sender, target_id) {
+                return Err(ApiError::runtime(NO_RECEIVER));
+            }
+            (Target::ExternalRuntime { target_extension_id: target_id.to_string() }, target_id.to_string(), &args[1..])
         } else {
             match args.first().and_then(Value::as_str) {
-                Some(other) if other != call.extension_id => return Err(ApiError::runtime(NO_RECEIVER)),
-                Some(_) => (Target::Runtime, &args[1..]),
-                None => (Target::Runtime, args.get(if args.first().is_some_and(Value::is_null) { 1 } else { 0 }..).unwrap_or(&[])),
+                Some(other) if other != call.extension_id => {
+                    if !self.external_sender_allowed(&sender, other) {
+                        return Err(ApiError::runtime(NO_RECEIVER));
+                    }
+                    (Target::ExternalRuntime { target_extension_id: other.to_string() }, other.to_string(), &args[1..])
+                }
+                Some(_) => (Target::Runtime, call.extension_id.clone(), &args[1..]),
+                None => (
+                    Target::Runtime,
+                    call.extension_id.clone(),
+                    args.get(if args.first().is_some_and(Value::is_null) { 1 } else { 0 }..).unwrap_or(&[]),
+                ),
             }
         };
         let name = rest.iter().find(|v| v.is_object()).and_then(|v| v.get("name")).and_then(Value::as_str).unwrap_or("").to_string();
         let explicit_id = rest.iter().rev().find_map(Value::as_str).map(String::from);
 
-        let sender_json = self.sender_json(&sender);
+        let sender_json = self.sender_json_for(&sender, &recipient_id);
         let mut bus = self.bus.borrow_mut();
         let port_id = explicit_id.unwrap_or_else(|| bus.fresh_port_id(sender.id));
         let effects = bus.connect(sender.id, port_id.clone(), &name, target, sender_json)?;
@@ -679,6 +762,15 @@ impl Dispatcher {
     }
 
     pub fn dispatch(&self, call: ApiCall, reply: Reply) {
+        if call.extension_id == crate::serve::EXTERNAL_BRIDGE_KEY {
+            match call.function.as_str() {
+                "runtime.sendMessage" => self.runtime_send_message(&call, reply),
+                "runtime.connect" => reply(self.connect(&call, false)),
+                "__bus.post" | "__bus.disconnect" => self.bus_internal(call, reply),
+                other => reply(Err(err(ErrorKind::PermissionDenied, format!("'{other}' is not available to web pages")))),
+            }
+            return;
+        }
         if call.function.starts_with("__bus.") {
             return self.bus_internal(call, reply);
         }
@@ -1859,5 +1951,177 @@ mod tests {
         let mut actual: Vec<String> = EMITTED_EVENTS.iter().map(|s| s.to_string()).collect();
         actual.sort();
         assert_eq!(claimed, actual);
+    }
+
+    #[test]
+    fn externally_connectable_webpage_and_cross_extension_messaging() {
+        let (d, host) = setup(
+            r#"{"manifest_version":3,"name":"Pass","version":"1","host_permissions":["https://account.proton.me/*"],"externally_connectable":{"matches":["https://account.proton.me/*"],"ids":["allowed-ext"]}}"#,
+        );
+        // Install a second extension allowed to talk to ID and a third one that is not.
+        let ok_id = "allowed-ext".to_string();
+        let no_id = "denied-ext".to_string();
+        d.install(
+            &ok_id,
+            crate::manifest::parse_manifest(r#"{"manifest_version":3,"name":"Allowed","version":"1"}"#).manifest.unwrap(),
+            InstallOptions { base_url: format!("chrome-extension://{ok_id}/"), locales: vec![], files: Files::new() },
+        );
+        d.install(
+            &no_id,
+            crate::manifest::parse_manifest(r#"{"manifest_version":3,"name":"Denied","version":"1"}"#).manifest.unwrap(),
+            InstallOptions { base_url: format!("chrome-extension://{no_id}/"), locales: vec![], files: Files::new() },
+        );
+
+        d.context_created(ContextInfo {
+            id: 1,
+            extension_id: ID.into(),
+            kind: ContextKind::Background,
+            tab_id: None,
+            frame_id: None,
+            url: Some(format!("chrome-extension://{ID}/bg.html")),
+        })
+        .unwrap();
+        d.context_created(ContextInfo {
+            id: 2,
+            extension_id: ok_id.clone(),
+            kind: ContextKind::Background,
+            tab_id: None,
+            frame_id: None,
+            url: None,
+        })
+        .unwrap();
+        d.context_created(ContextInfo {
+            id: 3,
+            extension_id: no_id.clone(),
+            kind: ContextKind::Background,
+            tab_id: None,
+            frame_id: None,
+            url: None,
+        })
+        .unwrap();
+
+        d.set_browser_state(&json!({
+            "windows": [{
+                "id": 1,
+                "tabs": [{ "id": 42, "url": "https://account.proton.me/authorize", "title": "Proton", "active": true }]
+            }]
+        }))
+        .unwrap();
+
+        // Allowed webpage context.
+        d.external_context_created(ContextInfo {
+            id: 100,
+            extension_id: crate::serve::EXTERNAL_BRIDGE_KEY.into(),
+            kind: ContextKind::Other,
+            tab_id: Some(42),
+            frame_id: Some(0),
+            url: Some("https://account.proton.me/authorize".into()),
+        })
+        .unwrap();
+        // Disallowed webpage context.
+        d.external_context_created(ContextInfo {
+            id: 101,
+            extension_id: crate::serve::EXTERNAL_BRIDGE_KEY.into(),
+            kind: ContextKind::Other,
+            tab_id: Some(43),
+            frame_id: Some(0),
+            url: Some("https://evil.example/".into()),
+        })
+        .unwrap();
+
+        let ext_caller = |ctx_id: u64, ext_id: &str| Caller {
+            context: if ext_id == crate::serve::EXTERNAL_BRIDGE_KEY { ContextKind::Other } else { ContextKind::Background },
+            context_id: Some(ctx_id),
+            tab_id: None,
+            frame_id: None,
+            url: None,
+        };
+
+        // 1. Webpage -> allowed extension: delivered as external_message with url/origin/tab and NO sender.id.
+        let slot: Rc<RefCell<Option<ApiResult>>> = Rc::new(RefCell::new(None));
+        let s = Rc::clone(&slot);
+        d.dispatch(
+            ApiCall {
+                extension_id: crate::serve::EXTERNAL_BRIDGE_KEY.into(),
+                function: "runtime.sendMessage".into(),
+                args: vec![json!(ID), json!({"type": "fork"})],
+                caller: ext_caller(100, crate::serve::EXTERNAL_BRIDGE_KEY),
+            },
+            Box::new(move |r| *s.borrow_mut() = Some(r)),
+        );
+        let delivered = host.deliveries.borrow().clone();
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0].0, 1);
+        assert_eq!(delivered[0].1["type"], "external_message");
+        assert!(delivered[0].1["sender"].get("id").is_none());
+        assert_eq!(delivered[0].1["sender"]["origin"], "https://account.proton.me");
+        assert_eq!(delivered[0].1["sender"]["tab"]["id"], 42);
+        let req_id = delivered[0].1["requestId"].as_u64().unwrap();
+        call_from(&d, "__bus.reply", vec![json!(req_id), json!(true), json!(true), json!({"type": "success"})], ext_caller(1, ID)).unwrap();
+        assert_eq!(slot.borrow_mut().take().unwrap().unwrap(), json!({"response": {"type": "success"}}));
+
+        // 2. Webpage -> non-matching URL is refused with NO_RECEIVER.
+        let err_res = {
+            let slot: Rc<RefCell<Option<ApiResult>>> = Rc::new(RefCell::new(None));
+            let s = Rc::clone(&slot);
+            d.dispatch(
+                ApiCall {
+                    extension_id: crate::serve::EXTERNAL_BRIDGE_KEY.into(),
+                    function: "runtime.sendMessage".into(),
+                    args: vec![json!(ID), json!({"type": "fork"})],
+                    caller: ext_caller(101, crate::serve::EXTERNAL_BRIDGE_KEY),
+                },
+                Box::new(move |r| *s.borrow_mut() = Some(r)),
+            );
+            slot.borrow_mut().take().unwrap()
+        };
+        assert!(err_res.is_err());
+
+        // 3. Webpage cannot call privileged APIs.
+        let priv_res = {
+            let slot: Rc<RefCell<Option<ApiResult>>> = Rc::new(RefCell::new(None));
+            let s = Rc::clone(&slot);
+            d.dispatch(
+                ApiCall {
+                    extension_id: crate::serve::EXTERNAL_BRIDGE_KEY.into(),
+                    function: "storage.local.get".into(),
+                    args: vec![],
+                    caller: ext_caller(100, crate::serve::EXTERNAL_BRIDGE_KEY),
+                },
+                Box::new(move |r| *s.borrow_mut() = Some(r)),
+            );
+            slot.borrow_mut().take().unwrap()
+        };
+        assert_eq!(priv_res.unwrap_err().kind, ErrorKind::PermissionDenied);
+
+        // 4. Allowed extension -> extension succeeds (with sender.id), denied extension fails.
+        host.deliveries.borrow_mut().clear();
+        let slot2: Rc<RefCell<Option<ApiResult>>> = Rc::new(RefCell::new(None));
+        let s2 = Rc::clone(&slot2);
+        d.dispatch(
+            ApiCall {
+                extension_id: ok_id.clone(),
+                function: "runtime.sendMessage".into(),
+                args: vec![json!(ID), json!("hi")],
+                caller: ext_caller(2, &ok_id),
+            },
+            Box::new(move |r| *s2.borrow_mut() = Some(r)),
+        );
+        let delivered = host.deliveries.borrow().clone();
+        assert_eq!(delivered[0].1["type"], "external_message");
+        assert_eq!(delivered[0].1["sender"]["id"], ok_id);
+
+        let denied_slot: Rc<RefCell<Option<ApiResult>>> = Rc::new(RefCell::new(None));
+        let ds = Rc::clone(&denied_slot);
+        d.dispatch(
+            ApiCall {
+                extension_id: no_id.clone(),
+                function: "runtime.sendMessage".into(),
+                args: vec![json!(ID), json!("hi")],
+                caller: ext_caller(3, &no_id),
+            },
+            Box::new(move |r| *ds.borrow_mut() = Some(r)),
+        );
+        assert!(denied_slot.borrow_mut().take().unwrap().is_err());
     }
 }

@@ -13,6 +13,11 @@ pub const VIRTUAL_PREFIX: &str = "__cgx__/";
 pub const BACKGROUND_PAGE: &str = "_generated_background_page.html";
 pub const SHIM_JS: &str = include_str!("../../../Shim/webext-shim.js");
 pub const BOOT_JS: &str = include_str!("../../../Shim/boot.js");
+/// The webpage `externally_connectable` program (`Shim/external-connect.js`), run via `MAIN_BRIDGE`.
+pub const EXTERNAL_CONNECT_JS: &str = include_str!("../../../Shim/external-connect.js");
+/// The bridge key of the `externally_connectable` webpage program. Extension ids never contain `_`, so it cannot
+/// collide with one.
+pub const EXTERNAL_BRIDGE_KEY: &str = "__external__";
 
 fn html_escape_attr(s: &str) -> String {
     s.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;").replace('>', "&gt;")
@@ -421,6 +426,14 @@ impl Dispatcher {
         self.content_script_programs_in(&Target::new(url, is_top_frame, fallback_url))
     }
 
+    /// Installed extensions whose `externally_connectable.matches` allow a webpage at `url` to message or connect.
+    pub fn external_connectable_ids_for(&self, url: &str) -> Vec<String> {
+        let exts = self.extensions.borrow();
+        let mut ids: Vec<String> = exts.values().filter(|e| e.manifest.allows_external_url(url)).map(|e| e.id.clone()).collect();
+        ids.sort();
+        ids
+    }
+
     /// [`Dispatcher::content_script_programs`] for a document whose page and tab are known.
     pub fn content_script_programs_in(&self, target: &Target<'_>) -> serde_json::Value {
         let bundles = self.content_script_bundles_in(target);
@@ -428,6 +441,13 @@ impl Dispatcher {
         if let Some(store) = crate::store::store_for_url(target.url) {
             programs
                 .push(serde_json::json!({ "extensionId": crate::store::STORE_BRIDGE_KEY, "world": "MAIN_BRIDGE", "program": crate::store::store_program(store) }));
+        }
+        if !self.external_connectable_ids_for(target.url).is_empty() {
+            programs.push(serde_json::json!({
+                "extensionId": EXTERNAL_BRIDGE_KEY,
+                "world": "MAIN_BRIDGE",
+                "program": EXTERNAL_CONNECT_JS,
+            }));
         }
         // One program per extension and world: an extension's scripts for its isolated world share one global scope, and the ones
         // for the page's world another.
@@ -876,5 +896,28 @@ mod tests {
         let d = dispatcher();
         assert_eq!(d.extension_for_url(&format!("{BASE}x.js")).as_deref(), Some("abcdefghijklmnopabcdefghijklmnop"));
         assert_eq!(d.extension_for_url("chrome-extension://other/x.js"), None);
+    }
+
+    #[test]
+    fn externally_connectable_injects_main_bridge_only_for_matching_urls() {
+        let d = Dispatcher::new(Rc::new(NullHost), Registry::builtin());
+        let manifest = parse_manifest(
+            r#"{"manifest_version":3,"name":"Proton Pass","version":"1","externally_connectable":{"matches":["https://account.proton.me/*"]}}"#,
+        )
+        .manifest
+        .unwrap();
+        let id = "ghmbeldphafepmbegfdlkpapadhbakde".to_string();
+        d.install(&id, manifest, InstallOptions { base_url: format!("chrome-extension://{id}/"), locales: vec![], files: Files::new() });
+        assert_eq!(d.external_connectable_ids_for("https://account.proton.me/login"), vec![id.clone()]);
+        assert!(d.external_connectable_ids_for("https://example.com/").is_empty());
+
+        let matched = d.content_script_programs("https://account.proton.me/login", true, None);
+        let arr = matched.as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["extensionId"], EXTERNAL_BRIDGE_KEY);
+        assert_eq!(arr[0]["world"], "MAIN_BRIDGE");
+
+        let unmatched = d.content_script_programs("https://example.com/", true, None);
+        assert!(unmatched.as_array().unwrap().is_empty());
     }
 }

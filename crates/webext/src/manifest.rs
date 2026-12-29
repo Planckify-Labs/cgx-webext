@@ -125,6 +125,22 @@ pub struct WebAccessibleResource {
     pub use_dynamic_url: bool,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct ExternallyConnectable {
+    pub ids: Vec<String>,
+    pub matches: Vec<String>,
+    pub accepts_tls_channel_id: bool,
+    pub(crate) compiled_matches: OnceCell<MatchPatternSet>,
+}
+
+impl PartialEq for ExternallyConnectable {
+    fn eq(&self, other: &Self) -> bool {
+        self.ids == other.ids && self.matches == other.matches && self.accepts_tls_channel_id == other.accepts_tls_channel_id
+    }
+}
+
+impl Eq for ExternallyConnectable {}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Command {
     pub name: String,
@@ -170,6 +186,7 @@ pub struct Manifest {
     pub options_page: String,
     pub options_open_in_tab: bool,
     pub web_accessible_resources: Vec<WebAccessibleResource>,
+    pub externally_connectable: Option<ExternallyConnectable>,
     pub csp_extension_pages: String,
     pub csp_sandbox: String,
     pub commands: Vec<Command>,
@@ -194,6 +211,38 @@ impl Manifest {
 
     pub fn is_mv3(&self) -> bool {
         self.manifest_version == 3
+    }
+
+    /// Whether a web page at `url` may message or connect to this extension via `externally_connectable.matches`.
+    pub fn allows_external_url(&self, url: &str) -> bool {
+        let Some(ec) = &self.externally_connectable else {
+            return false;
+        };
+        if ec.matches.is_empty() {
+            return false;
+        }
+        let compiled = ec.compiled_matches.get_or_init(|| {
+            let mut set = MatchPatternSet::new();
+            for pat in &ec.matches {
+                if let Ok(mp) = MatchPattern::parse(pat, MatchDialect::Chrome)
+                    && mp.valid_for_externally_connectable()
+                {
+                    let _ = set.add(pat, MatchDialect::Chrome);
+                }
+            }
+            set
+        });
+        compiled.matches(url)
+    }
+
+    /// Whether another extension with `sender_id` may message or connect to this extension.
+    /// Per Chrome's `externally_connectable` specification, omitting the key allows all extensions; declaring it
+    /// restricts connections to the listed `ids` (or `"*"`).
+    pub fn allows_external_extension(&self, sender_id: &str) -> bool {
+        match &self.externally_connectable {
+            None => true,
+            Some(ec) => ec.ids.iter().any(|id| id == "*" || id == sender_id),
+        }
     }
 }
 
@@ -548,6 +597,27 @@ fn parse_war(ctx: &mut Ctx, root: &Value, m: &mut Manifest) {
     }
 }
 
+fn parse_externally_connectable(ctx: &mut Ctx, root: &Value, m: &mut Manifest) {
+    let Some(ec) = root.get("externally_connectable") else { return };
+    if !ec.is_object() {
+        ctx.warn("externally_connectable", "expected an object; ignoring");
+        return;
+    }
+    let ids = ctx.string_list(ec, "ids", "externally_connectable.");
+    let raw_matches = ctx.string_list(ec, "matches", "externally_connectable.");
+    let mut matches = Vec::with_capacity(raw_matches.len());
+    for pat in raw_matches {
+        match MatchPattern::parse(&pat, MatchDialect::Chrome) {
+            Ok(mp) if mp.valid_for_externally_connectable() => matches.push(pat),
+            Ok(_) => ctx
+                .warn("externally_connectable.matches", format!("pattern '{pat}' is too broad or unsupported for externally_connectable")),
+            Err(e) => ctx.warn("externally_connectable.matches", format!("invalid match pattern '{pat}': {e}")),
+        }
+    }
+    let accepts_tls_channel_id = ctx.boolean(ec, "accepts_tls_channel_id", false);
+    m.externally_connectable = Some(ExternallyConnectable { ids, matches, accepts_tls_channel_id, compiled_matches: OnceCell::new() });
+}
+
 fn parse_csp(ctx: &mut Ctx, root: &Value, m: &mut Manifest) {
     m.csp_extension_pages = default_extension_csp().to_string();
     match root.get("content_security_policy") {
@@ -644,6 +714,7 @@ pub fn parse_manifest(text: &str) -> ManifestParseResult {
         options_page: String::new(),
         options_open_in_tab: false,
         web_accessible_resources: vec![],
+        externally_connectable: None,
         csp_extension_pages: String::new(),
         csp_sandbox: String::new(),
         commands: vec![],
@@ -663,6 +734,7 @@ pub fn parse_manifest(text: &str) -> ManifestParseResult {
     parse_content_scripts(&mut ctx, &root, &mut m);
     parse_action(&mut ctx, &root, &mut m);
     parse_war(&mut ctx, &root, &mut m);
+    parse_externally_connectable(&mut ctx, &root, &mut m);
     parse_csp(&mut ctx, &root, &mut m);
 
     if let Some(o) = root.get("options_ui").filter(|o| o.is_object()) {
@@ -940,5 +1012,26 @@ mod tests {
         let r = parse_manifest(r#"{"manifest_version":3,"name":"x","version":"1","description":5,"permissions":"storage","icons":3}"#);
         assert!(r.manifest.is_some());
         assert!(r.warnings().count() >= 2);
+    }
+
+    #[test]
+    fn externally_connectable_parsing_and_matching() {
+        let default = parse_ok(r#"{"manifest_version":3,"name":"x","version":"1"}"#);
+        assert!(default.externally_connectable.is_none());
+        assert!(!default.allows_external_url("https://account.proton.me/login"));
+        assert!(default.allows_external_extension("any-other-ext"));
+
+        let parsed = parse_manifest(
+            r#"{"manifest_version":3,"name":"x","version":"1","externally_connectable":{"matches":["https://account.proton.me/*","<all_urls>","https://*.com/*"],"ids":["ext-a"]}}"#,
+        );
+        let m = parsed.manifest.as_ref().unwrap();
+        assert_eq!(parsed.warnings().count(), 2);
+        assert!(m.allows_external_url("https://account.proton.me/authorize?app=proton-pass-extension"));
+        assert!(!m.allows_external_url("https://evil.example/authorize"));
+        assert!(m.allows_external_extension("ext-a"));
+        assert!(!m.allows_external_extension("ext-b"));
+
+        let wild = parse_ok(r#"{"manifest_version":3,"name":"x","version":"1","externally_connectable":{"ids":["*"]}}"#);
+        assert!(wild.allows_external_extension("ext-b"));
     }
 }

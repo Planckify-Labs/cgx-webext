@@ -37,6 +37,9 @@ pub enum Target {
     Runtime,
     /// `tabs.connect` / `tabs.sendMessage`: the content scripts of a tab, or of one frame in it.
     Tab { tab_id: i64, frame_id: Option<i64> },
+    /// External `runtime.connect` / `runtime.sendMessage` from a web page (`externally_connectable`) or another
+    /// extension: delivered to `runtime.onConnectExternal` / `runtime.onMessageExternal` in `target_extension_id`.
+    ExternalRuntime { target_extension_id: String },
 }
 
 /// Something the dispatcher must do after a bus operation.
@@ -58,6 +61,7 @@ impl std::fmt::Debug for Effect {
 
 struct Port {
     extension_id: String,
+    target_extension_id: String,
     sender: ContextId,
     /// Targets that have not yet said whether they have an `onConnect` listener.
     pending: HashSet<ContextId>,
@@ -68,6 +72,7 @@ struct Port {
 
 struct Request {
     extension_id: String,
+    target_extension_id: String,
     sender: ContextId,
     waiting: HashSet<ContextId>,
     any_listener: bool,
@@ -124,11 +129,17 @@ impl Bus {
         let mut ids: Vec<ContextId> = self
             .contexts
             .values()
-            .filter(|c| c.extension_id == extension_id && c.id != sender)
+            .filter(|c| c.id != sender)
             .filter(|c| match target {
-                Target::Runtime => matches!(c.kind, ContextKind::Background | ContextKind::ExtensionPage),
+                Target::Runtime => c.extension_id == extension_id && matches!(c.kind, ContextKind::Background | ContextKind::ExtensionPage),
                 Target::Tab { tab_id, frame_id } => {
-                    c.kind == ContextKind::ContentScript && c.tab_id == Some(*tab_id) && frame_id.is_none_or(|f| c.frame_id == Some(f))
+                    c.extension_id == extension_id
+                        && c.kind == ContextKind::ContentScript
+                        && c.tab_id == Some(*tab_id)
+                        && frame_id.is_none_or(|f| c.frame_id == Some(f))
+                }
+                Target::ExternalRuntime { target_extension_id } => {
+                    c.extension_id == *target_extension_id && matches!(c.kind, ContextKind::Background | ContextKind::ExtensionPage)
                 }
             })
             .map(|c| c.id)
@@ -165,17 +176,28 @@ impl Bus {
             return Err(ApiError::runtime("Too many open ports."));
         }
 
+        let (target_extension_id, envelope_type) = match &target {
+            Target::ExternalRuntime { target_extension_id } => (target_extension_id.clone(), "external_connect"),
+            _ => (extension_id.clone(), "connect"),
+        };
         let targets = self.targets(&extension_id, sender, &target);
         if targets.is_empty() {
             return Ok(vec![Effect::Deliver(sender, disconnect_envelope(&port_id, Some(NO_RECEIVER)))]);
         }
         let effects = targets
             .iter()
-            .map(|&t| Effect::Deliver(t, json!({ "type": "connect", "portId": port_id, "name": name, "sender": sender_json })))
+            .map(|&t| Effect::Deliver(t, json!({ "type": envelope_type, "portId": port_id, "name": name, "sender": sender_json })))
             .collect();
         self.ports.insert(
             port_id,
-            Port { extension_id, sender, pending: targets.into_iter().collect(), receivers: HashSet::new(), ever_accepted: false },
+            Port {
+                extension_id,
+                target_extension_id,
+                sender,
+                pending: targets.into_iter().collect(),
+                receivers: HashSet::new(),
+                ever_accepted: false,
+            },
         );
         Ok(effects)
     }
@@ -248,6 +270,10 @@ impl Bus {
         if self.requests.values().filter(|r| r.extension_id == extension_id).count() >= MAX_PENDING_MESSAGES_PER_EXTENSION {
             return vec![Effect::Complete(reply, Err(ApiError::runtime("Too many pending messages.")))];
         }
+        let (target_extension_id, envelope_type) = match &target {
+            Target::ExternalRuntime { target_extension_id } => (target_extension_id.clone(), "external_message"),
+            _ => (extension_id.clone(), "message"),
+        };
         let targets = self.targets(&extension_id, sender, &target);
         if targets.is_empty() {
             return vec![Effect::Complete(reply, Err(ApiError::runtime(NO_RECEIVER)))];
@@ -256,11 +282,20 @@ impl Bus {
         let request_id = self.next_request;
         let effects = targets
             .iter()
-            .map(|&t| Effect::Deliver(t, json!({ "type": "message", "requestId": request_id, "message": message, "sender": sender_json })))
+            .map(|&t| {
+                Effect::Deliver(t, json!({ "type": envelope_type, "requestId": request_id, "message": message, "sender": sender_json }))
+            })
             .collect();
         self.requests.insert(
             request_id,
-            Request { extension_id, sender, waiting: targets.into_iter().collect(), any_listener: false, reply: Some(reply) },
+            Request {
+                extension_id,
+                target_extension_id,
+                sender,
+                waiting: targets.into_iter().collect(),
+                any_listener: false,
+                reply: Some(reply),
+            },
         );
         effects
     }
@@ -338,14 +373,26 @@ impl Bus {
 
     /// The extension was removed: forget its contexts and ports, and fail the calls still waiting for its contexts.
     pub fn drop_extension(&mut self, extension_id: &str) -> Vec<Effect> {
-        self.contexts.retain(|_, c| c.extension_id != extension_id);
-        self.ports.retain(|_, p| p.extension_id != extension_id);
-        let mut ids: Vec<u64> = self.requests.iter().filter(|(_, r)| r.extension_id == extension_id).map(|(id, _)| *id).collect();
+        let mut ctx_ids: Vec<ContextId> = self.contexts.iter().filter(|(_, c)| c.extension_id == extension_id).map(|(&id, _)| id).collect();
+        ctx_ids.sort_unstable();
+        let mut effects = vec![];
+        for id in ctx_ids {
+            effects.extend(self.context_destroyed(id));
+        }
+        self.ports.retain(|_, p| p.extension_id != extension_id && p.target_extension_id != extension_id);
+        let mut ids: Vec<u64> = self
+            .requests
+            .iter()
+            .filter(|(_, r)| r.extension_id == extension_id || r.target_extension_id == extension_id)
+            .map(|(id, _)| *id)
+            .collect();
         ids.sort_unstable();
-        ids.into_iter()
-            .filter_map(|id| self.requests.remove(&id)?.reply)
-            .map(|reply| Effect::Complete(reply, Err(ApiError::runtime("Extension context invalidated."))))
-            .collect()
+        effects.extend(
+            ids.into_iter()
+                .filter_map(|id| self.requests.remove(&id)?.reply)
+                .map(|reply| Effect::Complete(reply, Err(ApiError::runtime("Extension context invalidated.")))),
+        );
+        effects
     }
 
     pub fn open_port_count(&self) -> usize {
@@ -653,5 +700,53 @@ mod tests {
         }
         assert_eq!(refused, 5);
         assert_eq!(b.open_port_count(), MAX_PORTS_PER_EXTENSION);
+    }
+
+    #[test]
+    fn external_messages_and_ports_deliver_external_envelopes_and_clean_up_on_drop() {
+        let mut b = bus();
+        b.context_created(ContextInfo {
+            id: 99,
+            extension_id: "__external__".into(),
+            kind: ContextKind::Other,
+            tab_id: Some(7),
+            frame_id: Some(0),
+            url: Some("https://account.proton.me/login".into()),
+        })
+        .unwrap();
+
+        let (result, reply) = slot();
+        let fx = b.send_message(
+            99,
+            json!({"type": "fork"}),
+            Target::ExternalRuntime { target_extension_id: EXT.into() },
+            json!({"url": "https://account.proton.me/login"}),
+            reply,
+        );
+        assert_eq!(deliveries(&fx), [(1, "external_message".into()), (2, "external_message".into())]);
+        let req_id = fx.iter().find_map(|e| if let Effect::Deliver(_, v) = e { v["requestId"].as_u64() } else { None }).unwrap();
+        run(fx);
+        run(b.reply(1, req_id, true, true, json!({"ok": true})).unwrap());
+        assert_eq!(result.borrow_mut().take().unwrap().unwrap(), json!({"response": {"ok": true}}));
+
+        let fx = b
+            .connect(
+                99,
+                "99.1".into(),
+                "channel",
+                Target::ExternalRuntime { target_extension_id: EXT.into() },
+                json!({"url": "https://account.proton.me/login"}),
+            )
+            .unwrap();
+        assert_eq!(deliveries(&fx), [(1, "external_connect".into()), (2, "external_connect".into())]);
+        run(b.accept(1, "99.1", true));
+        run(b.accept(2, "99.1", false));
+        let posted = b.post(99, "99.1", json!("hello")).unwrap();
+        assert_eq!(deliveries(&posted), [(1, "port_message".into())]);
+
+        // Dropping the target extension disconnects the external sender's port.
+        let drop_fx = b.drop_extension(EXT);
+        assert!(drop_fx.iter().any(|e| matches!(e, Effect::Deliver(99, v) if v["type"] == "port_disconnect" && v["portId"] == "99.1")));
+        assert_eq!(b.open_port_count(), 0);
     }
 }

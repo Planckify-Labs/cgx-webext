@@ -636,8 +636,10 @@
     /** Handles an envelope produced by the core's message bus. */
     function handleHostMessage(envelope) {
       switch (envelope && envelope.type) {
-        case 'connect': {
-          const event = ctx.events.get('runtime.onConnect');
+        case 'connect':
+        case 'external_connect': {
+          const eventName = envelope.type === 'external_connect' ? 'runtime.onConnectExternal' : 'runtime.onConnect';
+          const event = ctx.events.get(eventName);
           const listening = !!event && event.listeners.size > 0;
           if (listening) {
             const port = makePort(envelope.portId, envelope.name || '', envelope.sender);
@@ -655,12 +657,15 @@
           disconnectPort(envelope.portId, envelope.error);
           break;
         case 'message':
-          deliverMessage(envelope.message, envelope.sender).then((r) =>
+        case 'external_message': {
+          const eventName = envelope.type === 'external_message' ? 'runtime.onMessageExternal' : 'runtime.onMessage';
+          deliverMessageTo(eventName, envelope.message, envelope.sender).then((r) =>
             bridge
               .call('__bus.reply', [envelope.requestId, r.hasListeners, r.handled, r.response === undefined ? null : r.response])
               .catch(() => {})
           );
           break;
+        }
         case 'webRequest': {
           // A request the core matched to one of this context's listeners. Blocking listeners answer with a
           // BlockingResponse: returned, promised (Firefox), or passed to the callback (Chrome's asyncBlocking).
@@ -693,12 +698,12 @@
     }
 
     /**
-     * Delivers a runtime message to onMessage listeners and resolves with { hasListeners, handled, response }.
-     * A listener answers by calling sendResponse, by returning true (then calling sendResponse later), or by returning a
-     * Promise (Firefox style). The first answer wins.
+     * Delivers a runtime message to onMessage or onMessageExternal listeners and resolves with
+     * { hasListeners, handled, response }. A listener answers by calling sendResponse, by returning true
+     * (then calling sendResponse later), or by returning a Promise (Firefox style). The first answer wins.
      */
-    function deliverMessage(message, sender) {
-      const entry = ctx.events.get('runtime.onMessage');
+    function deliverMessageTo(eventName, message, sender) {
+      const entry = ctx.events.get(eventName);
       const listeners = entry ? [...entry.listeners] : [];
       return new Promise((resolve) => {
         const hasListeners = listeners.length > 0;
@@ -716,7 +721,7 @@
           try {
             result = listener(message, sender, (response) => finish(response));
           } catch (e) {
-            log.error('Uncaught error in runtime.onMessage listener:', e);
+            log.error(`Uncaught error in ${eventName} listener:`, e);
             continue;
           }
           if (result === true) {
@@ -732,6 +737,10 @@
         }
         if (pending === 0) checkDone();
       });
+    }
+
+    function deliverMessage(message, sender) {
+      return deliverMessageTo('runtime.onMessage', message, sender);
     }
 
     const browser = makeTree('browser');

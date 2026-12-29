@@ -253,6 +253,16 @@ impl MatchPattern {
     pub fn grants_all_hosts(&self) -> bool {
         self.all_urls || (self.any_host && self.port.is_none() && self.path == "/*")
     }
+
+    /// Chrome's restriction on `externally_connectable.matches`: must be `http`/`https`/`*` with a specific domain (or
+    /// `localhost` / IP literal), never `<all_urls>`, a lone `*` host, or a bare top-level domain like `*.com`.
+    pub fn valid_for_externally_connectable(&self) -> bool {
+        !self.all_urls
+            && !self.any_host
+            && !self.schemes.is_empty()
+            && self.schemes.iter().all(|s| matches!(*s, "http" | "https"))
+            && (self.host.contains('.') || self.host == "localhost" || self.host.starts_with('['))
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -435,5 +445,17 @@ mod tests {
         assert!(set.matches("http://b.com/x"));
         assert!(!set.matches("http://c.com/x"));
         assert!(MatchPatternSet::new().is_empty());
+    }
+
+    #[test]
+    fn externally_connectable_pattern_restrictions() {
+        for ok in ["https://account.proton.me/*", "*://*.example.com/*", "http://localhost/*", "http://127.0.0.1/*", "http://[::1]/*"] {
+            let p = MatchPattern::parse(ok, MatchDialect::Chrome).unwrap();
+            assert!(p.valid_for_externally_connectable(), "{ok} should be valid");
+        }
+        for bad in ["<all_urls>", "https://*/*", "*://*/*", "https://*.com/*", "file:///*", "ws://a.com/*"] {
+            let p = MatchPattern::parse(bad, MatchDialect::Chrome).unwrap();
+            assert!(!p.valid_for_externally_connectable(), "{bad} should be rejected");
+        }
     }
 }

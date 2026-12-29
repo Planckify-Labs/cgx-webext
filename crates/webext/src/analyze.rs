@@ -294,7 +294,7 @@ pub fn manifest_features(m: &Manifest) -> Vec<FeatureUse> {
         add("chrome_settings_overrides", Status::Unsupported, "search/homepage overrides are deliberately not supported");
     }
     if m.raw.get("externally_connectable").is_some() {
-        add("externally_connectable", Status::Planned, "");
+        add("externally_connectable", Status::Delegated, "");
     }
     if m.raw.get("native_messaging").is_some() || m.uses_permission("nativeMessaging") {
         add("native messaging", Status::Planned, "");
