@@ -38,7 +38,7 @@ All of this is covered by automated tests (`scripts/check.sh`):
 | `action` / `browserAction` / `pageAction` (badge, title, icon, popup, per tab), `contextMenus` / `menus`, `commands` | done |
 | `scripting` (`executeScript`, `insertCSS`, registered content scripts) and Firefox `tabs.executeScript`, with `activeTab` | done |
 | `declarativeNetRequest` (static, dynamic and session rules; 100,000 rules match in under 1 ms), `webRequest` with blocking listeners, `webNavigation` | done |
-| `chrome.*` (callbacks, `lastError`, MV3 promises) and `browser.*` (promises) JavaScript shim, `onMessage` semantics | done |
+| `chrome.*` (callbacks, `lastError`, MV3 promises) and `browser.*` (promises, optional callbacks) JavaScript shim, `onMessage` semantics | done |
 | C ABI (`webext.h`) | exercised by a real C program under ASan/UBSan/LSan |
 | CMake module | builds the Rust library and links it into a C++23 program, Debug and Release |
 | Ladybird patch | applies to a clean checkout at the pinned commit |

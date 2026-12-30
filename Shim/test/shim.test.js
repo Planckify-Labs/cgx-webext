@@ -101,15 +101,63 @@ test('sync functions listed in the registry are all provided synchronously', () 
   }
 });
 
-test('browser.* is promise based and rejects callbacks', async () => {
+test('browser.* is promise based', async () => {
   const { api, calls } = make();
   const result = await api.browser.storage.local.get('k');
   assert.deepEqual(result, { echoed: 'storage.local.get' });
   assert.deepEqual(calls.at(-1), { name: 'storage.local.get', args: ['k'] });
-  assert.throws(() => api.browser.storage.local.get('k', () => {}), TypeError);
   // Trailing undefined arguments are dropped so optional parameters behave.
   await api.browser.alarms.create('a', { delayInMinutes: 1 }, undefined);
   assert.deepEqual(calls.at(-1).args, ['a', { delayInMinutes: 1 }]);
+  // Unlike chrome.*, browser.* returns promises in MV2 too, also for settings.
+  const mv2 = make({ mv: 2 });
+  assert.deepEqual(await mv2.api.browser.tabs.get(1), { echoed: 'tabs.get' });
+  assert.deepEqual(await mv2.api.browser.privacy.network.networkPredictionEnabled.get({}), { echoed: '__setting.get' });
+});
+
+test('browser.* takes a trailing callback, as in Firefox', async () => {
+  let fail = false;
+  const calls = [];
+  const bridge = { call: async (name, args) => { calls.push({ name, args }); if (fail) throw new Error('boom'); return { id: 7 }; }, callSync() {} };
+  // Both manifest versions: uBlock Origin for Firefox is MV2 and calls browser.tabs.create(details, callback).
+  for (const mv of [2, 3]) {
+    const { api } = make({ mv, bridge });
+    const lastError = () => api.browser.runtime.lastError && api.browser.runtime.lastError.message;
+    const invocations = [
+      ['tabs.create', [{ url: 'dashboard.html' }], (cb) => api.browser.tabs.create({ url: 'dashboard.html' }, cb)],
+      ['__setting.get', ['privacy.network.networkPredictionEnabled', {}], (cb) => api.browser.privacy.network.networkPredictionEnabled.get({}, cb)],
+    ];
+    for (const [name, args, invoke] of invocations) {
+      const run = () => new Promise((resolve) => {
+        const returned = invoke((result) => resolve({ returned, result, error: lastError() }));
+      });
+      fail = false;
+      assert.deepEqual(await run(), { returned: undefined, result: { id: 7 }, error: undefined });
+      assert.deepEqual(calls.at(-1), { name, args }, 'the callback is not sent to the host');
+      fail = true;
+      assert.deepEqual(await run(), { returned: undefined, result: undefined, error: 'boom' });
+      await new Promise((r) => setImmediate(r));
+      assert.equal(lastError(), undefined, 'lastError must be cleared after the callback');
+    }
+  }
+});
+
+test('browser.* messaging hands its callback the unwrapped response', async () => {
+  let fail = false;
+  const calls = [];
+  const bridge = { call: async (name, args) => { calls.push({ name, args }); if (fail) throw new Error('boom'); return { response: 9 }; }, callSync() {} };
+  const { api } = make({ mv: 2, bridge });
+  for (const [name, args] of [['runtime.sendMessage', ['hi']], ['tabs.sendMessage', [5, 'hi']]]) {
+    const [ns, fn] = name.split('.');
+    const send = () => new Promise((resolve) => {
+      api.browser[ns][fn](...args, (response) => resolve({ response, error: api.browser.runtime.lastError && api.browser.runtime.lastError.message }));
+    });
+    fail = false;
+    assert.deepEqual(await send(), { response: 9, error: undefined });
+    assert.deepEqual(calls.at(-1), { name, args });
+    fail = true;
+    assert.deepEqual(await send(), { response: undefined, error: 'boom' });
+  }
 });
 
 test('chrome.* callback style delivers results and sets lastError', async () => {
@@ -125,7 +173,7 @@ test('chrome.* callback style delivers results and sets lastError', async () => 
   assert.deepEqual(bad, { r: undefined, err: 'boom' });
   await new Promise((r) => setImmediate(r));
   assert.equal(api.chrome.runtime.lastError, undefined, 'lastError must be cleared after the callback');
-  // browser.* sees the same lastError object semantics but never relies on it.
+  // Without a callback, browser.* rejects instead of setting lastError.
   await assert.rejects(api.browser.storage.local.get('k'), /boom/);
 });
 

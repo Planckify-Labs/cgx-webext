@@ -302,8 +302,9 @@ working.
    `inspectedWindow`, `network`, `recorder`, `performance`), together with the Ladybird developer tools they extend.
 2. `runtime.sendMessage` / `connect` from web pages (`externally_connectable`) and between extensions
    (`onMessageExternal`, `onConnectExternal`) SHALL work.
-3. THE `browser.*` namespace SHALL return Promises for every function and the `chrome.*` namespace SHALL accept callbacks
-   and set `runtime.lastError` in both browsers' styles, for every implemented API.
+3. THE asynchronous functions of the `browser.*` namespace SHALL return Promises when called without a callback, and those
+   of both `browser.*` and `chrome.*` SHALL accept completion callbacks and report failures to them through
+   `runtime.lastError`.
 
 ### Requirement 15: Permissions and security
 
