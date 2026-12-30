@@ -17,7 +17,8 @@
  * envelopes the core produces to api.handleHostMessage(envelope), in order, per context.
  *
  * Dialects:
- *   browser.*  Promise-based (Firefox style). Callbacks are not accepted.
+ *   browser.*  Asynchronous functions return a Promise (Firefox style). With a trailing callback, as Firefox also accepts,
+ *              they return nothing and report errors through browser.runtime.lastError.
  *   chrome.*   Callback-based. With a trailing callback, errors are reported through chrome.runtime.lastError. Without
  *              a callback it returns a Promise in Manifest V3, as Chrome does, and nothing in Manifest V2.
  */
@@ -377,27 +378,11 @@
       // BrowserSetting objects (privacy.* and browserSettings.*): { get, set, clear, onChange }.
       const makeSetting = (key) => {
         const invoke = (op, args) => {
-          const callArgs = [key, ...(args[0] && typeof args[0] === 'object' ? [args[0]] : [{}])];
-          if (style === 'browser') {
-            if (typeof args[args.length - 1] === 'function') {
-              throw new TypeError(`browser.${key}.${op}: callbacks are not supported; use the returned Promise`);
-            }
-            return bridge.call(`__setting.${op}`, callArgs);
-          }
-          const last = args[args.length - 1];
-          if (typeof last === 'function') {
-            const cb = args.pop();
-            bridge.call(`__setting.${op}`, [key, ...(args[0] && typeof args[0] === 'object' ? [args[0]] : [{}])]).then(
-              (result) => { ctx.lastError = undefined; safely(cb, [result]); },
-              (error) => {
-                ctx.lastError = { message: error && error.message ? error.message : String(error) };
-                try { safely(cb, []); } finally { ctx.lastError = undefined; }
-              }
-            );
-            return undefined;
-          }
+          const callback = typeof args[args.length - 1] === 'function' ? args.pop() : null;
+          const callArgs = [key, args[0] && typeof args[0] === 'object' ? args[0] : {}];
+          if (callback) return callWithCallback(`__setting.${op}`, callArgs, callback);
           const p = bridge.call(`__setting.${op}`, callArgs);
-          if (mv3) return p;
+          if (style === 'browser' || mv3) return p;
           p.catch(() => {});
           return undefined;
         };
@@ -524,34 +509,34 @@
       const encode = ARGUMENT_ENCODERS[full];
       const generic = function (...rawArgs) {
         const args = encode ? encode(rawArgs.slice()) : rawArgs;
-        if (style === 'browser') {
-          if (typeof args[args.length - 1] === 'function') {
-            throw new TypeError(`browser.${full}: callbacks are not supported; use the returned Promise`);
-          }
-          return bridge.call(full, trimTrailingUndefined(args));
-        }
-        // chrome.* style.
-        const last = args[args.length - 1];
-        if (typeof last === 'function') {
+        if (typeof args[args.length - 1] === 'function') {
           const callback = args.pop();
-          bridge.call(full, trimTrailingUndefined(args)).then(
-            (result) => {
-              ctx.lastError = undefined;
-              safely(callback, [result]);
-            },
-            (error) => {
-              ctx.lastError = { message: error && error.message ? error.message : String(error) };
-              try { safely(callback, []); } finally { ctx.lastError = undefined; }
-            }
-          );
-          return undefined;
+          return callWithCallback(full, trimTrailingUndefined(args), callback);
         }
         const promise = bridge.call(full, trimTrailingUndefined(args));
-        if (mv3) return promise;
+        if (style === 'browser' || mv3) return promise;
         promise.catch(() => {});
         return undefined;
       };
       return full === 'runtime.sendMessage' || full === 'tabs.sendMessage' ? wrapSendMessage(generic) : generic;
+    }
+
+    /**
+     * Calls `name` and hands the result to `callback`, or sets runtime.lastError while it runs. Both namespaces take
+     * callbacks: Firefox's browser.* does too, and uBlock Origin opens its tabs with browser.tabs.create(details, callback).
+     */
+    function callWithCallback(name, args, callback) {
+      bridge.call(name, args).then(
+        (result) => {
+          ctx.lastError = undefined;
+          safely(callback, [result]);
+        },
+        (error) => {
+          ctx.lastError = { message: error && error.message ? error.message : String(error) };
+          try { safely(callback, []); } finally { ctx.lastError = undefined; }
+        }
+      );
+      return undefined;
     }
 
     function safely(fn, args) {
