@@ -7,7 +7,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 
-function load(file, answers, userAgent) {
+function load(file, answers, userAgent, pageChrome) {
   const calls = [];
   let handler = null;
   const bridge = {
@@ -29,6 +29,7 @@ function load(file, answers, userAgent) {
   Object.defineProperty(Navigator.prototype, 'userAgent', { get: () => userAgent });
   const window = { console, Promise, Event, EventTarget, JSON, Object, Date, Map, Set, Array, String, Error, Navigator, navigator };
   window.window = window;
+  if (pageChrome) Object.defineProperty(window, 'chrome', { value: pageChrome, writable: true, enumerable: true, configurable: false });
   vm.createContext(window);
   const program = vm.runInContext(fs.readFileSync(path.join(__dirname, '..', file), 'utf8'), window);
   program(bridge);
@@ -49,6 +50,14 @@ test('chrome store: static answers and the user agent data', async () => {
   const high = await navigator.userAgentData.getHighEntropyValues(['uaFullVersion', 'bogus']);
   assert.equal(high.uaFullVersion, '153.0.0.0');
   assert.equal('bogus' in high, false);
+});
+
+test("chrome store: a page's own window.chrome that can't be defined again is extended", async () => {
+  const pageChrome = { app: {} };
+  const { window } = load('store-chrome.js', {}, CHROME_UA, pageChrome);
+  assert.equal(window.chrome, pageChrome);
+  assert.equal(await window.chrome.webstorePrivate.isInIncognitoMode(), false);
+  assert.equal(window.navigator.userAgentData.brands[1].brand, 'Chromium');
 });
 
 test('chrome store: install result codes reach the callback with lastError', async () => {

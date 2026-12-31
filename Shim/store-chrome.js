@@ -155,7 +155,8 @@
     csi: () => ({ startE: startTime, onloadT: startTime, pageT: Date.now() - startTime, tran: 15 }),
     loadTimes: () => ({ requestTime: startTime / 1000, startLoadTime: startTime / 1000, navigationType: 'Other', wasFetchedViaSpdy: true, connectionInfo: 'h2' }),
   });
-  Object.defineProperty(window, 'chrome', { value: chrome, writable: true, configurable: true, enumerable: true });
+  // A browser may give every page a window.chrome that can't be defined again (Ladybird does); it was extended in place.
+  if (window.chrome !== chrome) Object.defineProperty(window, 'chrome', { value: chrome, writable: true, configurable: true, enumerable: true });
 
   // The store decides whether this is a Chromium-based browser from navigator.userAgentData, which Ladybird does not have
   // yet. These are the low-entropy values a Chromium browser exposes, naming Ladybird as the browser brand.
